@@ -158,6 +158,7 @@ struct ImagePreviewerView: View {
 
     @ViewBuilder
     private var controlsBarView: some View {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             GlassEffectContainer(spacing: 12) {
                 controlButtonsRow
@@ -166,13 +167,20 @@ struct ImagePreviewerView: View {
                     .glassEffect(.regular.interactive(), in: .capsule)
             }
         } else {
-            controlButtonsRow
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(.thinMaterial)
-                .clipShape(.rect(cornerRadius: 14))
-                .shadow(radius: 4)
+            legacyControlsBarView
         }
+        #else
+        legacyControlsBarView
+        #endif
+    }
+
+    private var legacyControlsBarView: some View {
+        controlButtonsRow
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(.thinMaterial)
+            .clipShape(.rect(cornerRadius: 14))
+            .shadow(radius: 4)
     }
 
     private var controlButtonsRow: some View {
@@ -256,17 +264,25 @@ private struct PreviewBadgeStyleModifier: ViewModifier {
     let isAccent: Bool
 
     func body(content: Content) -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             content
                 .foregroundStyle(isAccent ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.primary))
                 .glassEffect(.regular, in: .capsule)
         } else {
-            content
-                .foregroundStyle(.white)
-                .background(
-                    Capsule()
-                        .fill(isAccent ? Color.accentColor.opacity(0.85) : Color.black.opacity(0.55))
-                )
+            legacyStyled(content)
         }
+        #else
+        legacyStyled(content)
+        #endif
+    }
+
+    private func legacyStyled(_ content: Content) -> some View {
+        content
+            .foregroundStyle(.white)
+            .background(
+                Capsule()
+                    .fill(isAccent ? Color.accentColor.opacity(0.85) : Color.black.opacity(0.55))
+            )
     }
 }

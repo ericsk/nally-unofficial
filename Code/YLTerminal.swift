@@ -53,7 +53,7 @@ public final class YLTerminal: NSObject {
     private var dirty: ContiguousArray<Bool> = []
     private var dirtyRows: ContiguousArray<Bool> = []
 
-    // Coalesced scroll-region dirty bounds during a single feedSpan pass
+    // Coalesced scroll-region dirty bounds during a single feedBuffer pass
     private var isFeedingSpan: Bool = false
     private var pendingScrollDirtyTop: Int = Int.max
     private var pendingScrollDirtyBottom: Int = -1
@@ -541,7 +541,7 @@ public final class YLTerminal: NSObject {
     public func feedData(_ data: Data, connection: Any) {
         data.withUnsafeBytes { rawBuffer in
             let byteBuffer = rawBuffer.assumingMemoryBound(to: UInt8.self)
-            self.feedSpan(byteBuffer.span)
+            self.feedBuffer(byteBuffer)
         }
     }
 
@@ -1216,10 +1216,16 @@ extension YLTerminal {
     public func feedBytes(_ bytes: UnsafePointer<UInt8>, length len: Int32, connection: Any) {
         guard len > 0 else { return }
         let buffer = UnsafeBufferPointer(start: bytes, count: Int(len))
-        feedSpan(buffer.span)
+        feedBuffer(buffer)
     }
 
+    #if compiler(>=6.2)
     public func feedSpan(_ bytes: Span<UInt8>) {
+        bytes.withUnsafeBufferPointer { feedBuffer($0) }
+    }
+    #endif
+
+    public func feedBuffer(_ bytes: UnsafeBufferPointer<UInt8>) {
         let len = bytes.count
         guard len > 0 else { return }
 

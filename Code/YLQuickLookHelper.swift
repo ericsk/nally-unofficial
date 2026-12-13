@@ -6,10 +6,10 @@
 //
 
 import Cocoa
-@preconcurrency import QuickLookUI
+import QuickLookUI
 
 @MainActor
-public final class YLQuickLookHelper: NSObject, @preconcurrency QLPreviewPanelDataSource, @preconcurrency QLPreviewPanelDelegate {
+public final class YLQuickLookHelper: NSObject, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     public static let shared = YLQuickLookHelper()
 
     public private(set) var previewURL: URL?
@@ -121,21 +121,27 @@ public final class YLQuickLookHelper: NSObject, @preconcurrency QLPreviewPanelDa
 
     // MARK: - QLPreviewPanelDataSource
 
-    public func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
-        return previewURL != nil ? 1 : 0
+    public nonisolated func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
+        MainActor.assumeIsolated {
+            previewURL != nil ? 1 : 0
+        }
     }
 
-    public func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> QLPreviewItem! {
-        return previewURL as QLPreviewItem?
+    public nonisolated func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> QLPreviewItem! {
+        let url: URL? = MainActor.assumeIsolated {
+            previewURL
+        }
+        return url as QLPreviewItem?
     }
 
     // MARK: - QLPreviewPanelDelegate
 
-    public func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
-        if event.type == .keyDown && (event.keyCode == 53 || event.keyCode == 49) { // ESC or Space
+    public nonisolated func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
+        let isDismissKey = event?.type == .keyDown && (event?.keyCode == 53 || event?.keyCode == 49) // ESC or Space
+        guard isDismissKey else { return false }
+        MainActor.assumeIsolated {
             closePreview()
-            return true
         }
-        return false
+        return true
     }
 }

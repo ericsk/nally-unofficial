@@ -677,9 +677,11 @@ struct MainSwiftUIWindowView: View {
                 .help("Manage Sites")
             }
 
+            #if compiler(>=6.2)
             if #available(macOS 26.0, *) {
                 ToolbarSpacer(.fixed)
             }
+            #endif
 
             ToolbarItem(id: "address") {
                 AddressBarTextField(
@@ -699,9 +701,11 @@ struct MainSwiftUIWindowView: View {
                 .frame(width: 280)
             }
 
+            #if compiler(>=6.2)
             if #available(macOS 26.0, *) {
                 ToolbarSpacer(.flexible)
             }
+            #endif
 
             ToolbarItem(id: "doubleByte") {
                 Toggle(isOn: $config.detectDoubleByte) {
