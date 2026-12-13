@@ -707,11 +707,23 @@ struct AppUIStateTests {
     @MainActor
     private final class SpyCloseWindow: NSWindow {
         var performCloseCount = 0
+        var stubAttachedSheet: NSWindow?
 
         override var canBecomeKey: Bool { true }
+        override var attachedSheet: NSWindow? {
+            stubAttachedSheet ?? super.attachedSheet
+        }
 
         override func performClose(_ sender: Any?) {
             performCloseCount += 1
+        }
+    }
+
+    private func restoreUserDefault(_ value: Any?, forKey key: String) {
+        if let value {
+            UserDefaults.standard.set(value, forKey: key)
+        } else {
+            UserDefaults.standard.removeObject(forKey: key)
         }
     }
 
@@ -805,8 +817,13 @@ struct AppUIStateTests {
         let savedMainWindow = controller._mainWindow
         let savedTelnetView = controller._telnetView
         let savedAddressField = controller.addressTextField
+        let savedAddressText = appState.addressText
         let savedIsKey = appState.isMainWindowKey
         let savedProvider = appState.keyWindowProvider
+        let savedRestoreConnection = UserDefaults.standard.object(forKey: "RestoreConnection")
+        let savedLastConnections = UserDefaults.standard.object(forKey: "LastConnectionsCodable")
+
+        UserDefaults.standard.set(false, forKey: "RestoreConnection")
 
         let (spyWindow, testTelnetView, addressField) = makeTestWindowWithTerminalAndAddressBar()
         controller._telnetView = testTelnetView
@@ -826,6 +843,9 @@ struct AppUIStateTests {
             if let savedTelnetView {
                 appState.syncTabs(from: savedTelnetView, updateAddressText: false)
             }
+            appState.addressText = savedAddressText
+            restoreUserDefault(savedRestoreConnection, forKey: "RestoreConnection")
+            restoreUserDefault(savedLastConnections, forKey: "LastConnectionsCodable")
         }
 
         let closeTabTitle = NSLocalizedString("Close Tab", comment: "Menu")
@@ -888,8 +908,13 @@ struct AppUIStateTests {
         let savedMainWindow = controller._mainWindow
         let savedTelnetView = controller._telnetView
         let savedAddressField = controller.addressTextField
+        let savedAddressText = appState.addressText
         let savedIsKey = appState.isMainWindowKey
         let savedProvider = appState.keyWindowProvider
+        let savedRestoreConnection = UserDefaults.standard.object(forKey: "RestoreConnection")
+        let savedLastConnections = UserDefaults.standard.object(forKey: "LastConnectionsCodable")
+
+        UserDefaults.standard.set(false, forKey: "RestoreConnection")
 
         let (spyWindow, testTelnetView, addressField) = makeTestWindowWithTerminalAndAddressBar()
         controller._telnetView = testTelnetView
@@ -911,6 +936,9 @@ struct AppUIStateTests {
             if let savedTelnetView {
                 appState.syncTabs(from: savedTelnetView, updateAddressText: false)
             }
+            appState.addressText = savedAddressText
+            restoreUserDefault(savedRestoreConnection, forKey: "RestoreConnection")
+            restoreUserDefault(savedLastConnections, forKey: "LastConnectionsCodable")
         }
 
         // Case A: YLView is first responder with 2 tabs open -> Cmd+W closes ONLY tab2, window stays open
@@ -975,8 +1003,13 @@ struct AppUIStateTests {
         let savedMainWindow = controller._mainWindow
         let savedTelnetView = controller._telnetView
         let savedAddressField = controller.addressTextField
+        let savedAddressText = appState.addressText
         let savedIsKey = appState.isMainWindowKey
         let savedProvider = appState.keyWindowProvider
+        let savedRestoreConnection = UserDefaults.standard.object(forKey: "RestoreConnection")
+        let savedLastConnections = UserDefaults.standard.object(forKey: "LastConnectionsCodable")
+
+        UserDefaults.standard.set(false, forKey: "RestoreConnection")
 
         let (spyWindow, testTelnetView, addressField) = makeTestWindowWithTerminalAndAddressBar()
         controller._telnetView = testTelnetView
@@ -998,6 +1031,9 @@ struct AppUIStateTests {
             if let savedTelnetView {
                 appState.syncTabs(from: savedTelnetView, updateAddressText: false)
             }
+            appState.addressText = savedAddressText
+            restoreUserDefault(savedRestoreConnection, forKey: "RestoreConnection")
+            restoreUserDefault(savedLastConnections, forKey: "LastConnectionsCodable")
         }
 
         // 1. Single tab with YLView first responder -> closes tab (1 -> 0), window stays open
@@ -1051,8 +1087,13 @@ struct AppUIStateTests {
         let savedMainWindow = controller._mainWindow
         let savedTelnetView = controller._telnetView
         let savedAddressField = controller.addressTextField
+        let savedAddressText = appState.addressText
         let savedIsKey = appState.isMainWindowKey
         let savedProvider = appState.keyWindowProvider
+        let savedRestoreConnection = UserDefaults.standard.object(forKey: "RestoreConnection")
+        let savedLastConnections = UserDefaults.standard.object(forKey: "LastConnectionsCodable")
+
+        UserDefaults.standard.set(false, forKey: "RestoreConnection")
 
         let (spyMainWindow, testTelnetView, addressField) = makeTestWindowWithTerminalAndAddressBar()
         let auxWindow = SpyCloseWindow(
@@ -1079,6 +1120,9 @@ struct AppUIStateTests {
             if let savedTelnetView {
                 appState.syncTabs(from: savedTelnetView, updateAddressText: false)
             }
+            appState.addressText = savedAddressText
+            restoreUserDefault(savedRestoreConnection, forKey: "RestoreConnection")
+            restoreUserDefault(savedLastConnections, forKey: "LastConnectionsCodable")
         }
 
         // Open 2 tabs in main window
@@ -1109,25 +1153,48 @@ struct AppUIStateTests {
 
     @Test("Main Window Key Lifecycle Tracking, Live Check Against Stale State, and ConfirmOnClose Respect")
     func testWindowKeyLifecycleAndConfirmOnClose() {
+        let config = YLLGlobalConfig.sharedInstance()
+        let prevMessageCount = config.onMessageCountChange
+        let prevAppearance = config.onAppearanceChange
+        let prevLayout = config.onLayoutChange
+        let prevHidden = config.onHiddenTextChange
+        let prevDoubleByte = config.onDetectDoubleByteChange
+        let prevAntiIdle = config.onAntiIdleChange
+
         let savedConfirm = UserDefaults.standard.object(forKey: "ConfirmOnClose")
+        let savedRestore = UserDefaults.standard.object(forKey: "RestoreConnection")
+        let savedLastConnections = UserDefaults.standard.object(forKey: "LastConnectionsCodable")
+        let savedMainWindowFrame = UserDefaults.standard.object(forKey: "NSWindow Frame nallyMainWindowFrame")
         defer {
-            if let savedConfirm {
-                UserDefaults.standard.set(savedConfirm, forKey: "ConfirmOnClose")
-            } else {
-                UserDefaults.standard.removeObject(forKey: "ConfirmOnClose")
-            }
+            config.onMessageCountChange = prevMessageCount
+            config.onAppearanceChange = prevAppearance
+            config.onLayoutChange = prevLayout
+            config.onHiddenTextChange = prevHidden
+            config.onDetectDoubleByteChange = prevDoubleByte
+            config.onAntiIdleChange = prevAntiIdle
+            restoreUserDefault(savedConfirm, forKey: "ConfirmOnClose")
+            restoreUserDefault(savedRestore, forKey: "RestoreConnection")
+            restoreUserDefault(savedLastConnections, forKey: "LastConnectionsCodable")
+            restoreUserDefault(savedMainWindowFrame, forKey: "NSWindow Frame nallyMainWindowFrame")
         }
 
-        let appState = AppState()
+        UserDefaults.standard.set(false, forKey: "RestoreConnection")
+
+        let appState = AppState(
+            modelConfiguration: ModelConfiguration(isStoredInMemoryOnly: true),
+            wireProgrammatically: false
+        )
         let controller = appState.controller
         let (spyWindow, testTelnetView, addressField) = makeTestWindowWithTerminalAndAddressBar()
         controller._telnetView = testTelnetView
         testTelnetView.delegate = controller
         controller.addressTextField = addressField
         defer {
+            spyWindow.stubAttachedSheet = nil
             if let sheet = spyWindow.attachedSheet {
                 spyWindow.endSheet(sheet)
             }
+            spyWindow.setFrameAutosaveName("")
             spyWindow.delegate = nil
             testTelnetView.delegate = nil
             controller.stopTimers()
@@ -1161,6 +1228,22 @@ struct AppUIStateTests {
         #expect(closedTab == true)
         #expect(testTelnetView.numberOfTabViewItems == 1)
         #expect(spyWindow.performCloseCount == 0)
+
+        // Attached sheet on main window blocks closing tabs or the window behind it
+        let dummySheet = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 140),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        #expect(appState.shouldCloseTabOnCloseCommand(keyWindow: spyWindow) == true)
+        spyWindow.stubAttachedSheet = dummySheet
+        #expect(appState.shouldCloseTabOnCloseCommand(keyWindow: spyWindow) == false)
+        #expect(appState.performCloseCommand(keyWindow: spyWindow) == false)
+        #expect(testTelnetView.numberOfTabViewItems == 1)
+        #expect(spyWindow.performCloseCount == 0)
+        spyWindow.stubAttachedSheet = nil
+        #expect(appState.shouldCloseTabOnCloseCommand(keyWindow: spyWindow) == true)
 
         // Connected tab with ConfirmOnClose = true presents confirmation sheet instead of closing tab or window
         UserDefaults.standard.set(true, forKey: "ConfirmOnClose")

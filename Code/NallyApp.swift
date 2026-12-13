@@ -114,12 +114,19 @@ public final class AppState {
     }
 
     @ObservationIgnored private var lastSelectedTabID: ObjectIdentifier?
-    @ObservationIgnored private var stateObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var stateObserver: NSObjectProtocol?
     @ObservationIgnored internal var keyWindowProvider: @MainActor () -> NSWindow? = { NSApp.keyWindow }
 
-    public init() {
+    public convenience init() {
+        self.init(modelConfiguration: nil, wireProgrammatically: true)
+    }
+
+    internal init(
+        modelConfiguration: ModelConfiguration?,
+        wireProgrammatically: Bool = true
+    ) {
         let exif = YLExifController()
-        let ctrl = YLController()
+        let ctrl = YLController(modelConfiguration: modelConfiguration)
 
         ctrl._exifController = exif
 
@@ -128,7 +135,9 @@ public final class AppState {
         ctrl.appState = self
 
         // 1. Setup controllers programmatically
-        ctrl.setupProgrammatically()
+        if wireProgrammatically {
+            ctrl.setupProgrammatically()
+        }
 
         // 2. Precreate YLView & YLMarkedTextView (YLView.init already configures itself)
         let telnetView = YLView(frame: .zero)
@@ -149,6 +158,12 @@ public final class AppState {
                 self.controller.updateAntiIdleTimerState()
                 self.controller.updateBlinkTimerState()
             }
+        }
+    }
+
+    deinit {
+        if let stateObserver {
+            NotificationCenter.default.removeObserver(stateObserver)
         }
     }
 
@@ -189,7 +204,8 @@ public final class AppState {
     public func shouldCloseTabOnCloseCommand(keyWindow: NSWindow?) -> Bool {
         guard let mainWindow = controller._mainWindow,
               let keyWindow,
-              keyWindow === mainWindow else {
+              keyWindow === mainWindow,
+              mainWindow.attachedSheet == nil else {
             return false
         }
         let liveTabCount = controller._telnetView?.numberOfTabViewItems ?? tabs.count
@@ -207,6 +223,9 @@ public final class AppState {
         if shouldCloseTabOnCloseCommand(keyWindow: keyWindow) {
             controller.closeTab(nil)
             return true
+        }
+        guard keyWindow?.attachedSheet == nil else {
+            return false
         }
         keyWindow?.performClose(nil)
         return false
