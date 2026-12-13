@@ -317,14 +317,14 @@ extension YLView {
         // Offload large paste wrapping off MainActor now that YLTextSuite is Sendable
         if text.count > 4096 {
             YLEncodingTable.ensureLoaded()
-            Task.detached(priority: .userInitiated) { [weak self, weak conn] in
-                let textSuite = YLTextSuite()
-                let wrapped = textSuite.wrapText(text, withLength: lineWidth, encoding: encoding)
-                let padded = textSuite.paddingText(wrapped, withLeftPadding: lPadding)
-                await MainActor.run {
-                    guard let self, let conn, conn.connected, self.frontMostConnection() === conn else { return }
-                    self.insertText(padded, withDelay: 50)
-                }
+            Task { @MainActor [weak self, weak conn] in
+                let padded = await Task.detached(priority: .userInitiated) {
+                    let textSuite = YLTextSuite()
+                    let wrapped = textSuite.wrapText(text, withLength: lineWidth, encoding: encoding)
+                    return textSuite.paddingText(wrapped, withLeftPadding: lPadding)
+                }.value
+                guard let self, let conn, conn.connected, self.frontMostConnection() === conn else { return }
+                self.insertText(padded, withDelay: 50)
             }
         } else {
             let textSuite = YLTextSuite()
