@@ -9,7 +9,7 @@ struct TextSuiteTests {
         YLEncodingTable.initTable()
     }
 
-    struct TestCase {
+    struct TestCase: Sendable {
         let input: String
         let length: Int32
         let expected: String

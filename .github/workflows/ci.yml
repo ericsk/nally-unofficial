@@ -19,6 +19,24 @@ jobs:
           xcodebuild -version
           swift --version
 
+      - name: Prepare unlocked ephemeral Keychain for headless tests
+        run: |
+          KEYCHAIN_PATH="${RUNNER_TEMP}/nally-ci.keychain-db"
+          KEYCHAIN_PASS="nally-ci-ephemeral"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          KEYCHAINS=("$KEYCHAIN_PATH")
+          while IFS= read -r kc; do
+            kc="${kc#\"}"
+            kc="${kc%\"}"
+            if [[ -n "$kc" && "$kc" != "$KEYCHAIN_PATH" ]]; then
+              KEYCHAINS+=("$kc")
+            fi
+          done < <(security list-keychains -d user | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' || true)
+          security list-keychains -d user -s "${KEYCHAINS[@]}"
+          security default-keychain -d user -s "$KEYCHAIN_PATH"
+
       - name: Build & execute unit tests (Debug)
         run: make test
 

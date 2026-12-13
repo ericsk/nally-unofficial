@@ -1,5 +1,8 @@
 import Testing
 import Foundation
+import AppKit
+import Combine
+import CoreText
 import SwiftUI
 import SwiftData
 @testable import Nally
@@ -634,8 +637,11 @@ struct AppUIStateTests {
         window.contentView = container
         container.addSubview(field)
 
-        // Allow the dispatched main-queue focus call to run
-        try await Task.sleep(for: .milliseconds(50))
+        // Allow the dispatched main-queue focus call to run (bounded poll for virtualized CI runners)
+        let focusDeadline = ContinuousClock.now + .seconds(1)
+        while appState.focusAddressBar && ContinuousClock.now < focusDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
 
         #expect(appState.focusAddressBar == false)
         let responder = window.firstResponder
@@ -750,7 +756,7 @@ struct AppUIStateTests {
             timestamp: ProcessInfo.processInfo.systemUptime,
             windowNumber: windowNumber,
             context: nil,
-            characters: "w",
+            characters: charsIgnoringMods,
             charactersIgnoringModifiers: charsIgnoringMods,
             isARepeat: false,
             keyCode: 13
@@ -804,6 +810,43 @@ struct AppUIStateTests {
         return matches
     }
 
+    private func waitForCommandWTitle(
+        _ expectedTitle: String,
+        in mainMenu: NSMenu,
+        timeout: Duration = .seconds(1)
+    ) async throws {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if collectExactCommandWItems(in: mainMenu).first?.title == expectedTitle {
+                return
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    private func waitForShiftCommandWItem(
+        in mainMenu: NSMenu,
+        timeout: Duration = .seconds(1)
+    ) async throws {
+        let relevantModifiers: NSEvent.ModifierFlags = [.command, .shift, .option, .control]
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            for topItem in mainMenu.items {
+                guard let submenu = topItem.submenu else { continue }
+                submenu.delegate?.menuNeedsUpdate?(submenu)
+                submenu.update()
+                if submenu.items.contains(where: {
+                    !$0.isHidden && !$0.isSeparatorItem
+                        && $0.keyEquivalent.lowercased() == "w"
+                        && $0.keyEquivalentModifierMask.intersection(relevantModifiers) == [.command, .shift]
+                }) {
+                    return
+                }
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
     @Test("Runtime NSApp.mainMenu Has Single Cmd+W Item Without System performClose Duplicate and Dynamic Title")
     func testMainMenuSingleCmdWItemAndDynamicTitle() async throws {
         guard let mainMenu = NSApp.mainMenu,
@@ -855,7 +898,7 @@ struct AppUIStateTests {
         // 1. Main window key + 0 tabs: single Cmd+W titled "Close Window", no system performClose:, no Shift+Cmd+W duplicate
         appState.syncTabs(from: testTelnetView, updateAddressText: false)
         controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification, object: spyWindow))
-        try await Task.sleep(for: .milliseconds(50))
+        try await waitForCommandWTitle(closeWindowTitle, in: mainMenu)
 
         let zeroTabCmdW = collectExactCommandWItems(in: mainMenu)
         #expect(zeroTabCmdW.count == 1)
@@ -872,7 +915,8 @@ struct AppUIStateTests {
         testTelnetView.addTabViewItem(tab1)
         testTelnetView.addTabViewItem(tab2)
         testTelnetView.selectTabViewItem(tab2)
-        try await Task.sleep(for: .milliseconds(50))
+        try await waitForCommandWTitle(closeTabTitle, in: mainMenu)
+        try await waitForShiftCommandWItem(in: mainMenu)
 
         let multiTabCmdW = collectExactCommandWItems(in: mainMenu)
         #expect(multiTabCmdW.count == 1)
@@ -888,7 +932,7 @@ struct AppUIStateTests {
         // 3. Auxiliary window becomes key (main window resigns key) while 2 tabs stay open:
         // single Cmd+W reverts to "Close Window"
         controller.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: spyWindow))
-        try await Task.sleep(for: .milliseconds(50))
+        try await waitForCommandWTitle(closeWindowTitle, in: mainMenu)
 
         let auxKeyCmdW = collectExactCommandWItems(in: mainMenu)
         #expect(auxKeyCmdW.count == 1)
@@ -941,6 +985,8 @@ struct AppUIStateTests {
             restoreUserDefault(savedLastConnections, forKey: "LastConnectionsCodable")
         }
 
+        let closeTabTitle = NSLocalizedString("Close Tab", comment: "Menu")
+
         // Case A: YLView is first responder with 2 tabs open -> Cmd+W closes ONLY tab2, window stays open
         let tab1 = makeDisconnectedTab(name: "Tab1")
         let tab2 = makeDisconnectedTab(name: "Tab2")
@@ -949,7 +995,7 @@ struct AppUIStateTests {
         testTelnetView.selectTabViewItem(tab2)
         #expect(spyWindow.makeFirstResponder(testTelnetView) == true)
         #expect(spyWindow.firstResponder === testTelnetView)
-        try await Task.sleep(for: .milliseconds(30))
+        try await waitForCommandWTitle(closeTabTitle, in: mainMenu)
 
         let event1 = makeCommandWEvent(windowNumber: spyWindow.windowNumber)
         #expect(spyWindow.performKeyEquivalent(with: event1) == false)
@@ -968,7 +1014,7 @@ struct AppUIStateTests {
         addressField.selectText(nil)
         let responder = spyWindow.firstResponder
         #expect(responder === addressField || (responder as? NSText)?.delegate === addressField)
-        try await Task.sleep(for: .milliseconds(30))
+        try await waitForCommandWTitle(closeTabTitle, in: mainMenu)
 
         let event2 = makeCommandWEvent(windowNumber: spyWindow.windowNumber)
         #expect(spyWindow.performKeyEquivalent(with: event2) == false)
@@ -983,7 +1029,7 @@ struct AppUIStateTests {
         let tab4 = makeDisconnectedTab(name: "Tab4")
         testTelnetView.addTabViewItem(tab4)
         testTelnetView.selectTabViewItem(tab4)
-        try await Task.sleep(for: .milliseconds(50))
+        try await waitForShiftCommandWItem(in: mainMenu)
 
         let shiftEvent = makeCommandWEvent(windowNumber: spyWindow.windowNumber, modifiers: [.command, .shift])
         #expect(spyWindow.performKeyEquivalent(with: shiftEvent) == false)
@@ -1036,12 +1082,15 @@ struct AppUIStateTests {
             restoreUserDefault(savedLastConnections, forKey: "LastConnectionsCodable")
         }
 
+        let closeTabTitle = NSLocalizedString("Close Tab", comment: "Menu")
+        let closeWindowTitle = NSLocalizedString("Close Window", comment: "Menu")
+
         // 1. Single tab with YLView first responder -> closes tab (1 -> 0), window stays open
         let onlyTab = makeDisconnectedTab(name: "Solo")
         testTelnetView.addTabViewItem(onlyTab)
         testTelnetView.selectTabViewItem(onlyTab)
         #expect(spyWindow.makeFirstResponder(testTelnetView) == true)
-        try await Task.sleep(for: .milliseconds(30))
+        try await waitForCommandWTitle(closeTabTitle, in: mainMenu)
 
         let cmdW1 = makeCommandWEvent(windowNumber: spyWindow.windowNumber)
         #expect(spyWindow.performKeyEquivalent(with: cmdW1) == false)
@@ -1058,7 +1107,7 @@ struct AppUIStateTests {
         addressField.selectText(nil)
         let responder = spyWindow.firstResponder
         #expect(responder === addressField || (responder as? NSText)?.delegate === addressField)
-        try await Task.sleep(for: .milliseconds(30))
+        try await waitForCommandWTitle(closeTabTitle, in: mainMenu)
 
         let cmdW2 = makeCommandWEvent(windowNumber: spyWindow.windowNumber)
         #expect(spyWindow.performKeyEquivalent(with: cmdW2) == false)
@@ -1068,7 +1117,7 @@ struct AppUIStateTests {
         #expect(spyWindow.performCloseCount == 0)
 
         // 3. Zero tabs with main window key -> Cmd+W closes the main window via performClose
-        try await Task.sleep(for: .milliseconds(30))
+        try await waitForCommandWTitle(closeWindowTitle, in: mainMenu)
         let cmdW3 = makeCommandWEvent(windowNumber: spyWindow.windowNumber)
         #expect(spyWindow.performKeyEquivalent(with: cmdW3) == false)
         #expect(mainMenu.performKeyEquivalent(with: cmdW3) == true)
@@ -1133,9 +1182,10 @@ struct AppUIStateTests {
         testTelnetView.selectTabViewItem(tab2)
 
         // Auxiliary window (Sites / Settings / EXIF / ImagePreviewer) becomes key
+        let closeWindowTitle = NSLocalizedString("Close Window", comment: "Menu")
         controller.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: spyMainWindow))
         appState.keyWindowProvider = { auxWindow }
-        try await Task.sleep(for: .milliseconds(30))
+        try await waitForCommandWTitle(closeWindowTitle, in: mainMenu)
 
         #expect(appState.isMainWindowKey == false)
         #expect(appState.shouldShowCloseTabMenuItem == false)

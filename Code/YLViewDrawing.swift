@@ -196,6 +196,16 @@ private final class RowDrawingBuffer {
             runStringIndices = [CFIndex](repeating: 0, count: count)
         }
     }
+
+    func enqueueFallback(scalar: UInt32, entry: FallbackEntry) {
+        guard let us = UnicodeScalar(scalar) else { return }
+        let entryIdx = fallbackEntries.count
+        fallbackEntries.append(entry)
+        for unit in us.utf16 {
+            fallbackUTF16.append(unit)
+            utf16ToEntry.append(entryIdx)
+        }
+    }
 }
 
 @MainActor
@@ -211,6 +221,29 @@ extension YLView {
         if scalar >= 0x2589 && scalar <= 0x258F { return true } // BLOCK ▉▊▋▌▍▎▏
         if scalar >= 0x25E2 && scalar <= 0x25E5 { return true } // TRIANGLE ◢◣◤◥
         return false
+    }
+
+    private nonisolated static func drawGlyphBatch(
+        font: CTFont,
+        context: CGContext,
+        fgColor: CGColor,
+        hiddenStroke: Bool,
+        glyphs: inout [CGGlyph],
+        positions: inout [CGPoint]
+    ) {
+        let count = min(glyphs.count, positions.count)
+        guard count > 0 else { return }
+        context.setFillColor(fgColor)
+        context.setTextDrawingMode(hiddenStroke ? .stroke : .fill)
+        glyphs.withUnsafeBufferPointer { gBuf in
+            positions.withUnsafeBufferPointer { pBuf in
+                if let gPtr = gBuf.baseAddress, let pPtr = pBuf.baseAddress {
+                    CTFontDrawGlyphs(font, gPtr, pPtr, count, context)
+                }
+            }
+        }
+        glyphs.removeAll(keepingCapacity: true)
+        positions.removeAll(keepingCapacity: true)
     }
 
     @objc(drawStringForRow:context:)
@@ -265,54 +298,10 @@ extension YLView {
             var asciiFgBold = false
             var asciiHiddenStroke = false
 
-            let flushASCIIBatch = {
-                let count = buffer.asciiGlyphs.count
-                guard count > 0 else { return }
-                let fgColor = style.cgColor(index: asciiFgIdx, hilite: asciiFgBold)
-                myCGContext.setFillColor(fgColor)
-                myCGContext.setTextDrawingMode(asciiHiddenStroke ? .stroke : .fill)
-                buffer.asciiGlyphs.withUnsafeBufferPointer { gBuf in
-                    buffer.asciiPositions.withUnsafeBufferPointer { pBuf in
-                        if let gPtr = gBuf.baseAddress, let pPtr = pBuf.baseAddress {
-                            CTFontDrawGlyphs(englishFont, gPtr, pPtr, count, myCGContext)
-                        }
-                    }
-                }
-                buffer.asciiGlyphs.removeAll(keepingCapacity: true)
-                buffer.asciiPositions.removeAll(keepingCapacity: true)
-            }
-
             // Active batch style tracking for BMP CJK fast path
             var cjkFgIdx = -1
             var cjkFgBold = false
             var cjkHiddenStroke = false
-
-            let flushCJKBatch = {
-                let count = buffer.cjkGlyphs.count
-                guard count > 0 else { return }
-                let fgColor = style.cgColor(index: cjkFgIdx, hilite: cjkFgBold)
-                myCGContext.setFillColor(fgColor)
-                myCGContext.setTextDrawingMode(cjkHiddenStroke ? .stroke : .fill)
-                buffer.cjkGlyphs.withUnsafeBufferPointer { gBuf in
-                    buffer.cjkPositions.withUnsafeBufferPointer { pBuf in
-                        if let gPtr = gBuf.baseAddress, let pPtr = pBuf.baseAddress {
-                            CTFontDrawGlyphs(chineseFont, gPtr, pPtr, count, myCGContext)
-                        }
-                    }
-                }
-                buffer.cjkGlyphs.removeAll(keepingCapacity: true)
-                buffer.cjkPositions.removeAll(keepingCapacity: true)
-            }
-
-            let enqueueFallback = { (scalar: UInt32, entry: RowDrawingBuffer.FallbackEntry) in
-                guard let us = UnicodeScalar(scalar) else { return }
-                let entryIdx = buffer.fallbackEntries.count
-                buffer.fallbackEntries.append(entry)
-                for unit in us.utf16 {
-                    buffer.fallbackUTF16.append(unit)
-                    buffer.utf16ToEntry.append(entryIdx)
-                }
-            }
 
             // Scan dirty cells in row
             x = start
@@ -349,7 +338,14 @@ extension YLView {
                         if glyph != 0 {
                             if !buffer.asciiGlyphs.isEmpty &&
                                (fgIdx != asciiFgIdx || fgBold != asciiFgBold || hiddenStroke != asciiHiddenStroke) {
-                                flushASCIIBatch()
+                                Self.drawGlyphBatch(
+                                    font: englishFont,
+                                    context: myCGContext,
+                                    fgColor: style.cgColor(index: asciiFgIdx, hilite: asciiFgBold),
+                                    hiddenStroke: asciiHiddenStroke,
+                                    glyphs: &buffer.asciiGlyphs,
+                                    positions: &buffer.asciiPositions
+                                )
                             }
                             asciiFgIdx = fgIdx
                             asciiFgBold = fgBold
@@ -368,7 +364,14 @@ extension YLView {
                         if CTFontGetGlyphsForCharacters(englishFont, &unit, &glyph, 1), glyph != 0 {
                             if !buffer.asciiGlyphs.isEmpty &&
                                (fgIdx != asciiFgIdx || fgBold != asciiFgBold || hiddenStroke != asciiHiddenStroke) {
-                                flushASCIIBatch()
+                                Self.drawGlyphBatch(
+                                    font: englishFont,
+                                    context: myCGContext,
+                                    fgColor: style.cgColor(index: asciiFgIdx, hilite: asciiFgBold),
+                                    hiddenStroke: asciiHiddenStroke,
+                                    glyphs: &buffer.asciiGlyphs,
+                                    positions: &buffer.asciiPositions
+                                )
                             }
                             asciiFgIdx = fgIdx
                             asciiFgBold = fgBold
@@ -380,9 +383,9 @@ extension YLView {
                         }
                     }
 
-                    enqueueFallback(
-                        scalar,
-                        RowDrawingBuffer.FallbackEntry(
+                    buffer.enqueueFallback(
+                        scalar: scalar,
+                        entry: RowDrawingBuffer.FallbackEntry(
                             cellCol: x,
                             origin: pos,
                             isDoubleByte: false,
@@ -418,8 +421,26 @@ extension YLView {
                     }
 
                     if isSpecialSymbol(scalar) {
-                        flushASCIIBatch()
-                        flushCJKBatch()
+                        if !buffer.asciiGlyphs.isEmpty {
+                            Self.drawGlyphBatch(
+                                font: englishFont,
+                                context: myCGContext,
+                                fgColor: style.cgColor(index: asciiFgIdx, hilite: asciiFgBold),
+                                hiddenStroke: asciiHiddenStroke,
+                                glyphs: &buffer.asciiGlyphs,
+                                positions: &buffer.asciiPositions
+                            )
+                        }
+                        if !buffer.cjkGlyphs.isEmpty {
+                            Self.drawGlyphBatch(
+                                font: chineseFont,
+                                context: myCGContext,
+                                fgColor: style.cgColor(index: cjkFgIdx, hilite: cjkFgBold),
+                                hiddenStroke: cjkHiddenStroke,
+                                glyphs: &buffer.cjkGlyphs,
+                                positions: &buffer.cjkPositions
+                            )
+                        }
                         drawSpecialSymbolInternal(
                             scalar,
                             column: Int32(x - 1),
@@ -445,7 +466,14 @@ extension YLView {
                             if CTFontGetGlyphsForCharacters(chineseFont, &unit, &glyph, 1), glyph != 0 {
                                 if !buffer.cjkGlyphs.isEmpty &&
                                    (fgIdx != cjkFgIdx || fgBold != cjkFgBold || hiddenStroke != cjkHiddenStroke) {
-                                    flushCJKBatch()
+                                    Self.drawGlyphBatch(
+                                        font: chineseFont,
+                                        context: myCGContext,
+                                        fgColor: style.cgColor(index: cjkFgIdx, hilite: cjkFgBold),
+                                        hiddenStroke: cjkHiddenStroke,
+                                        glyphs: &buffer.cjkGlyphs,
+                                        positions: &buffer.cjkPositions
+                                    )
                                 }
                                 cjkFgIdx = fgIdx
                                 cjkFgBold = fgBold
@@ -467,9 +495,9 @@ extension YLView {
                         }
 
                         if !drewFast {
-                            enqueueFallback(
-                                scalar,
-                                RowDrawingBuffer.FallbackEntry(
+                            buffer.enqueueFallback(
+                                scalar: scalar,
+                                entry: RowDrawingBuffer.FallbackEntry(
                                     cellCol: x,
                                     origin: pos,
                                     isDoubleByte: true,
@@ -486,8 +514,26 @@ extension YLView {
             }
 
             // Flush batched fast-path glyphs
-            flushASCIIBatch()
-            flushCJKBatch()
+            if !buffer.asciiGlyphs.isEmpty {
+                Self.drawGlyphBatch(
+                    font: englishFont,
+                    context: myCGContext,
+                    fgColor: style.cgColor(index: asciiFgIdx, hilite: asciiFgBold),
+                    hiddenStroke: asciiHiddenStroke,
+                    glyphs: &buffer.asciiGlyphs,
+                    positions: &buffer.asciiPositions
+                )
+            }
+            if !buffer.cjkGlyphs.isEmpty {
+                Self.drawGlyphBatch(
+                    font: chineseFont,
+                    context: myCGContext,
+                    fgColor: style.cgColor(index: cjkFgIdx, hilite: cjkFgBold),
+                    hiddenStroke: cjkHiddenStroke,
+                    glyphs: &buffer.cjkGlyphs,
+                    positions: &buffer.cjkPositions
+                )
+            }
 
             // Paint clipped left-half glyphs for fast-path double-color CJK characters
             if !buffer.cjkDoubleColorDraws.isEmpty {
