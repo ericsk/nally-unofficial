@@ -154,7 +154,10 @@ public class YLController: NSObject, NSWindowDelegate {
     }
 
     public func windowChromeHeight(for window: NSWindow) -> CGFloat {
-        let titlebarHeight = window.frame.height - (window.contentView?.frame.height ?? window.frame.height)
+        let contentHeight = window.contentLayoutRect.height > 0
+            ? window.contentLayoutRect.height
+            : (window.contentView?.frame.height ?? window.frame.height)
+        let titlebarHeight = window.frame.height - contentHeight
         return max(0, titlebarHeight) + Self.tabBarHeight
     }
 
@@ -189,7 +192,8 @@ public class YLController: NSObject, NSWindowDelegate {
 
         window.hasShadow = true
         window.isOpaque = true
-        window.toolbarStyle = .unified
+        window.toolbarStyle = .expanded
+        window.layoutIfNeeded()
         window.setFrameAutosaveName("nallyMainWindowFrame")
 
         applyWindowFrame(for: window)

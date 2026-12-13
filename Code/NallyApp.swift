@@ -292,7 +292,7 @@ struct NallyApp: App {
             MainSwiftUIWindowView(appState: appState)
                 .modelContainer(appState.controller.modelContainer)
         }
-        .windowToolbarStyle(.unified)
+        .windowToolbarStyle(.expanded)
         .commands {
             NallyCommands()
         }
@@ -668,7 +668,7 @@ struct MainSwiftUIWindowView: View {
         }
         .background(Color.black)
         .toolbar(id: "main") {
-            ToolbarItem(id: "sites") {
+            ToolbarItem(id: "sites", placement: .navigation) {
                 Button {
                     appState.controller.editSites(nil)
                 } label: {
@@ -677,13 +677,7 @@ struct MainSwiftUIWindowView: View {
                 .help("Manage Sites")
             }
 
-            #if compiler(>=6.2)
-            if #available(macOS 26.0, *) {
-                ToolbarSpacer(.fixed)
-            }
-            #endif
-
-            ToolbarItem(id: "address") {
+            ToolbarItem(id: "address", placement: .navigation) {
                 AddressBarTextField(
                     text: Bindable(appState).addressText,
                     shouldFocus: appState.focusAddressBar,
@@ -701,13 +695,7 @@ struct MainSwiftUIWindowView: View {
                 .frame(width: 280)
             }
 
-            #if compiler(>=6.2)
-            if #available(macOS 26.0, *) {
-                ToolbarSpacer(.flexible)
-            }
-            #endif
-
-            ToolbarItem(id: "doubleByte") {
+            ToolbarItem(id: "doubleByte", placement: .navigation) {
                 Toggle(isOn: $config.detectDoubleByte) {
                     Label("Double Byte", systemImage: "character.textbox")
                 }
@@ -715,7 +703,7 @@ struct MainSwiftUIWindowView: View {
                 .help("Toggle Double Byte Detection")
             }
 
-            ToolbarItem(id: "showHiddenText") {
+            ToolbarItem(id: "showHiddenText", placement: .navigation) {
                 Toggle(isOn: $config.showHiddenText) {
                     Label("Hidden Text", systemImage: config.showHiddenText ? "eye" : "eye.slash")
                 }
@@ -723,7 +711,7 @@ struct MainSwiftUIWindowView: View {
                 .help("Toggle Show Hidden Text")
             }
 
-            ToolbarItem(id: "login") {
+            ToolbarItem(id: "login", placement: .navigation) {
                 Button {
                     appState.controller.autoLogin(nil)
                 } label: {

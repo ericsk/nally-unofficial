@@ -1312,4 +1312,61 @@ struct AppUIStateTests {
             spyWindow.endSheet(sheet)
         }
     }
+
+    @Test("Main Window Uses Expanded Titlebar and Left-Aligned Toolbar")
+    func testMainWindowExpandedTitlebarAndLeftAlignedToolbar() async throws {
+        let controller = AppState.shared.controller
+        let deadline = Date().addingTimeInterval(2.0)
+        while (controller._mainWindow == nil || (controller._mainWindow?.toolbar?.items.isEmpty ?? true)) && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        let window = try #require(controller._mainWindow)
+        window.layoutIfNeeded()
+
+        #expect(window.toolbarStyle == .expanded)
+        #expect(window.title == "Nally")
+
+        let toolbar = try #require(window.toolbar)
+        let items = toolbar.items
+        let rawIDs = items.map(\.itemIdentifier.rawValue)
+
+        // Inspect all items and their layout rects in window coordinates
+        var itemRects: [(id: String, minX: CGFloat, maxX: CGFloat)] = []
+        for item in items {
+            if let view = item.view ?? item.value(forKey: "_itemViewer") as? NSView {
+                let rect = view.convert(view.bounds, to: nil)
+                itemRects.append((item.itemIdentifier.rawValue, rect.minX, rect.maxX))
+            } else {
+                itemRects.append((item.itemIdentifier.rawValue, -1, -1))
+            }
+        }
+        print("[ToolbarAudit] windowWidth=\(window.frame.width) style=\(window.toolbarStyle.rawValue) title=\(window.title) items=\(itemRects)")
+
+        let sitesIndex = try #require(rawIDs.firstIndex(where: { $0.contains("sites") }))
+        let addressIndex = try #require(rawIDs.firstIndex(where: { $0.contains("address") }))
+        let doubleByteIndex = try #require(rawIDs.firstIndex(where: { $0.contains("doubleByte") }))
+        let hiddenTextIndex = try #require(rawIDs.firstIndex(where: { $0.contains("showHiddenText") }))
+        let loginIndex = try #require(rawIDs.firstIndex(where: { $0.contains("login") }))
+
+        #expect(sitesIndex < addressIndex)
+        #expect(addressIndex < doubleByteIndex)
+        #expect(doubleByteIndex < hiddenTextIndex)
+        #expect(hiddenTextIndex < loginIndex)
+
+        // No flexible space before sites / address pushing items to the right edge
+        let prefixIDs = rawIDs[..<sitesIndex]
+        #expect(!prefixIDs.contains(NSToolbarItem.Identifier.flexibleSpace.rawValue))
+
+        // Verify left-aligned frames start on the left half of the window and increase monotonically
+        let sitesRect = itemRects[sitesIndex]
+        let addressRect = itemRects[addressIndex]
+        let loginRect = itemRects[loginIndex]
+        if sitesRect.minX >= 0 && addressRect.minX >= 0 && loginRect.minX >= 0 {
+            #expect(sitesRect.minX < window.frame.width * 0.25)
+            #expect(sitesRect.minX < addressRect.minX)
+            #expect(addressRect.maxX <= loginRect.maxX)
+            #expect(loginRect.maxX < window.frame.width * 0.85)
+        }
+    }
 }
