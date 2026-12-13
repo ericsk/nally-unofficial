@@ -3,24 +3,11 @@ import SwiftUI
 
 extension YLController {
     // MARK: - Actions
+
     public func setDetectDoubleByte(_ ddb: Bool) {
         _telnetView?.frontMostConnection()?.site?.detectDoubleByte = ddb
     }
-    
-    @IBAction public func setDetectDoubleByteAction(_ sender: Any?) {
-        var ddb: Bool
-        if let control = sender as? NSControl {
-            ddb = control.integerValue != 0
-        } else if let menuItem = sender as? NSMenuItem {
-            ddb = menuItem.state == .off
-        } else if let boolVal = sender as? Bool {
-            ddb = boolVal
-        } else {
-            ddb = false
-        }
-        setDetectDoubleByte(ddb)
-    }
-    
+
     @objc(setEncodingWithEncoding:)
     public func setEncoding(_ encoding: YLEncoding) {
         guard let term = _telnetView?.frontMostTerminal() else { return }
@@ -29,9 +16,10 @@ extension YLController {
         term.setAllDirty()
         _telnetView?.updateBackedImage()
         _telnetView?.needsDisplay = true
+        AppState.shared.activeTabEncoding = encoding
         NotificationCenter.default.post(name: YLController.encodingDidChangeNotification, object: term)
     }
-    
+
     @IBAction
     @objc(setEncoding:)
     public func setEncodingAction(_ sender: Any?) {
@@ -46,7 +34,7 @@ extension YLController {
             }
         }
     }
-    
+
     @IBAction public func newTab(_ sender: Any?) {
         let connection = YLConnection()
         connection.connectionAddress = ""
@@ -54,12 +42,12 @@ extension YLController {
         let tabItem = NSTabViewItem(identifier: connection)
         _telnetView?.addTabViewItem(tabItem)
         _telnetView?.selectTabViewItem(tabItem)
-        
+
         let s = YLSite()
         s.encoding = YLLGlobalConfig.sharedInstance().defaultEncoding
         s.detectDoubleByte = YLLGlobalConfig.sharedInstance().detectDoubleByte
         connection.site = s
-        
+
         if let window = _mainWindow {
             window.makeKeyAndOrderFront(self)
         }
@@ -67,138 +55,125 @@ extension YLController {
         AppState.shared.addressText = ""
         requestAddressFieldFocus()
     }
-    
+
+    /// Normalizes a BBS address string into protocol + lowercase host/path for exact site matching.
+    public static func normalizedAddress(_ raw: String) -> (isSSH: Bool, normalizedTarget: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        let isSSH: Bool
+        var remainder: String
+
+        if lower.hasPrefix("ssh://") {
+            isSSH = true
+            remainder = String(lower.dropFirst(6))
+        } else if lower.hasPrefix("telnet://") {
+            isSSH = false
+            remainder = String(lower.dropFirst(9))
+        } else if lower.hasPrefix("bbs://") {
+            isSSH = false
+            remainder = String(lower.dropFirst(6))
+        } else {
+            isSSH = false
+            remainder = lower
+        }
+
+        while remainder.hasSuffix("/") {
+            remainder.removeLast()
+        }
+        return (isSSH, remainder)
+    }
+
+    /// Resolves an input address or bookmark name against saved sites using exact normalized
+    /// host/scheme matching or exact case-insensitive bookmark name matching (never substring match,
+    /// preventing credential leaks across similar domains).
+    public func resolveSite(forAddressString addressString: String) -> YLSite? {
+        let trimmed = addressString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let target = Self.normalizedAddress(trimmed)
+        guard !target.normalizedTarget.isEmpty else { return nil }
+
+        // 1. Exact normalized protocol + address match (case-insensitive)
+        if let exactAddressMatch = sitesList.first(where: { site in
+            let saved = Self.normalizedAddress(site.address)
+            return saved.isSSH == target.isSSH && saved.normalizedTarget == target.normalizedTarget
+        }) {
+            return exactAddressMatch.copySite()
+        }
+
+        // 2. Exact case-insensitive bookmark name match
+        if let exactNameMatch = sitesList.first(where: {
+            $0.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                .caseInsensitiveCompare(trimmed) == .orderedSame
+        }) {
+            return exactNameMatch.copySite()
+        }
+
+        // 3. Unmatched address: construct fresh site without copying saved credentials
+        let displayName: String
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("telnet://") {
+            displayName = String(trimmed.dropFirst(9))
+        } else if lower.hasPrefix("bbs://") {
+            displayName = String(trimmed.dropFirst(6))
+        } else {
+            displayName = trimmed
+        }
+
+        let isUTF8SSH = lower.hasPrefix("ssh://bbsu@")
+        let globalConfig = YLLGlobalConfig.sharedInstance()
+        return YLSite(
+            name: displayName,
+            address: trimmed,
+            encoding: isUTF8SSH ? .YLUTF8Encoding : globalConfig.defaultEncoding,
+            ansiColorKey: globalConfig.defaultANSIColorKey,
+            detectDoubleByte: globalConfig.detectDoubleByte
+        )
+    }
+
     @objc(connectToAddressString:)
     public func connect(toAddressString addressString: String) -> String {
-        var ssh = false
-        var name = addressString
-        if name.lowercased().hasPrefix("ssh://") {
-            ssh = true
-        }
-        if name.lowercased().hasPrefix("telnet://") {
-            name = String(name.dropFirst(9))
-        }
-        if name.lowercased().hasPrefix("bbs://") {
-            name = String(name.dropFirst(6))
-        }
-        
-        var matchedSites: [YLSite] = []
-        var connectSite = YLSite()
-        
-        if name.contains(".") { /* Normal address */
-            for site in sitesList {
-                let address = site.address
-                if address.contains(name) && !(ssh != address.hasPrefix("ssh://")) {
-                    matchedSites.append(site)
-                }
-            }
-            if !matchedSites.isEmpty {
-                matchedSites.sort { $0.address.count < $1.address.count }
-                if let firstSite = matchedSites.first {
-                    connectSite = firstSite.copySite()
-                }
-            } else {
-                connectSite.address = addressString
-                connectSite.name = name
-                let isUTF8SSH = addressString.lowercased().hasPrefix("ssh://bbsu@")
-                connectSite.encoding = isUTF8SSH ? .YLUTF8Encoding : YLLGlobalConfig.sharedInstance().defaultEncoding
-                connectSite.ansiColorKey = YLLGlobalConfig.sharedInstance().defaultANSIColorKey
-                connectSite.detectDoubleByte = YLLGlobalConfig.sharedInstance().detectDoubleByte
-            }
-        } else { /* Short Address? */
-            for site in sitesList {
-                let sName = site.name
-                if sName.contains(name) {
-                    matchedSites.append(site)
-                }
-            }
-            matchedSites.sort { $0.name.count < $1.name.count }
-            if matchedSites.isEmpty {
-                for site in sitesList {
-                    let address = site.address
-                    if address.contains(name) {
-                        matchedSites.append(site)
-                    }
-                }
-                matchedSites.sort { $0.address.count < $1.address.count }
-            }
-            if !matchedSites.isEmpty {
-                if let firstSite = matchedSites.first {
-                    connectSite = firstSite.copySite()
-                }
-            } else {
-                connectSite.address = addressString
-                connectSite.name = name
-                let isUTF8SSH = addressString.lowercased().hasPrefix("ssh://bbsu@")
-                connectSite.encoding = isUTF8SSH ? .YLUTF8Encoding : YLLGlobalConfig.sharedInstance().defaultEncoding
-                connectSite.ansiColorKey = YLLGlobalConfig.sharedInstance().defaultANSIColorKey
-                connectSite.detectDoubleByte = YLLGlobalConfig.sharedInstance().detectDoubleByte
-            }
+        guard let connectSite = resolveSite(forAddressString: addressString) else {
+            return ""
         }
         newConnection(with: connectSite)
         return connectSite.address
     }
-    
+
     @IBAction public func openLocation(_ sender: Any?) {
         if let window = _mainWindow {
             window.makeKeyAndOrderFront(self)
         }
         requestAddressFieldFocus()
     }
-    
+
     // MARK: - Address Bar Focus
-    
-    /// Requests focus on the toolbar address bar.
-    ///
-    /// SwiftUI `@FocusState` cannot drive a `TextField` placed inside `.toolbar` on macOS,
-    /// because toolbar items are hosted in a separate hosting view in the titlebar. So in
-    /// addition to raising the SwiftUI flag, locate the backing `NSTextField` in the window
-    /// frame view and make it first responder. This is deferred to the next run-loop turn so
-    /// it wins over tab-selection code that makes the terminal view first responder.
+
     public func requestAddressFieldFocus() {
         AppState.shared.focusAddressBar = true
         DispatchQueue.main.async { [weak self] in
-            self?.focusAddressField()
+            if self?.focusAddressField() == true {
+                AppState.shared.focusAddressBar = false
+            }
         }
     }
-    
+
     @discardableResult
     public func focusAddressField() -> Bool {
-        guard let window = _mainWindow,
-              let frameView = window.contentView?.superview ?? window.contentView,
-              let field = YLController.findAddressField(in: frameView) else {
-            NSLog("[Nally] Could not locate address bar field")
+        guard let field = addressTextField,
+              let window = field.window ?? _mainWindow else {
             return false
         }
         guard window.makeFirstResponder(field) else { return false }
         field.selectText(nil)
         return true
     }
-    
-    /// Finds the address bar `NSTextField` in a view hierarchy. Prefers a field whose
-    /// placeholder matches the address bar prompt (English or localized), falling back to
-    /// the first editable text field found.
-    public static func findAddressField(in root: NSView) -> NSTextField? {
-        let prompt = "Go to this address"
-        let placeholders: Set<String> = [prompt, NSLocalizedString(prompt, comment: "Address bar placeholder")]
-        var fallback: NSTextField?
-        
-        func search(_ view: NSView) -> NSTextField? {
-            if let field = view as? NSTextField, field.isEditable {
-                if let placeholder = field.placeholderString, placeholders.contains(placeholder) {
-                    return field
-                }
-                if fallback == nil { fallback = field }
-            }
-            for subview in view.subviews {
-                if let found = search(subview) { return found }
-            }
-            return nil
-        }
-        
-        return search(root) ?? fallback
+
+    public func focusTerminalView() {
+        guard let tv = _telnetView, let window = tv.window ?? _mainWindow else { return }
+        window.makeFirstResponder(tv)
     }
-    
+
     @IBAction public func selectNextTab(_ sender: Any?) {
         guard let tv = _telnetView, let selected = tv.selectedTabViewItem else { return }
         if tv.indexOfTabViewItem(selected) == tv.numberOfTabViewItems - 1 {
@@ -207,7 +182,7 @@ extension YLController {
             tv.selectNextTabViewItem(self)
         }
     }
-    
+
     @IBAction public func selectPrevTab(_ sender: Any?) {
         guard let tv = _telnetView, let selected = tv.selectedTabViewItem else { return }
         if tv.indexOfTabViewItem(selected) == 0 {
@@ -216,95 +191,114 @@ extension YLController {
             tv.selectPreviousTabViewItem(self)
         }
     }
-    
+
     @IBAction public func selectTabNumber(_ index: Int32) {
-        if let tv = _telnetView, index <= tv.numberOfTabViewItems {
+        if let tv = _telnetView, index >= 1, index <= tv.numberOfTabViewItems {
             tv.selectTabViewItem(at: Int(index - 1))
         }
     }
-    
+
     @IBAction public func closeTab(_ sender: Any?) {
-        guard let tv = _telnetView else { return }
-        if tv.numberOfTabViewItems == 0 { return }
-        
+        guard let tv = _telnetView, tv.numberOfTabViewItems > 0 else { return }
         guard let tabItem = tv.selectedTabViewItem else { return }
         closeTabViewItem(tabItem)
     }
-    
+
     @IBAction public func disconnect(_ sender: Any?) {
         guard let conn = _telnetView?.frontMostConnection(), conn.connected else { return }
         conn.terminal?.hasMessage = false
         conn.close()
+        updateAntiIdleTimerState()
+        updateBlinkTimerState()
     }
-    
+
     @objc public func closeTabViewItem(_ tabItem: NSTabViewItem) {
         guard _telnetView != nil else { return }
         guard let connection = tabItem.connection else {
             performCloseTabViewItem(tabItem)
             return
         }
-        
+
         let confirm = (UserDefaults.standard.object(forKey: "ConfirmOnClose") as? Bool) ?? true
-        if connection.connected && confirm {
+        if connection.connected && confirm, let window = _mainWindow {
             let alert = NSAlert()
             alert.messageText = NSLocalizedString("Are you sure you want to close this tab?", comment: "Sheet Title")
             alert.informativeText = NSLocalizedString("The connection is still alive. If you close this tab, the connection will be lost. Do you want to close this tab anyway?", comment: "Sheet Message")
             alert.addButton(withTitle: NSLocalizedString("Close", comment: "Default Button"))
             alert.addButton(withTitle: NSLocalizedString("Cancel", comment: "Cancel Button"))
-            
-            if let window = _mainWindow {
-                alert.beginSheetModal(for: window) { [weak self] response in
-                    if response == .alertFirstButtonReturn {
-                        self?.performCloseTabViewItem(tabItem)
-                    }
+
+            alert.beginSheetModal(for: window) { [weak self] response in
+                if response == .alertFirstButtonReturn {
+                    self?.performCloseTabViewItem(tabItem)
                 }
-            } else {
-                performCloseTabViewItem(tabItem)
             }
         } else {
             performCloseTabViewItem(tabItem)
         }
     }
-    
+
     private func performCloseTabViewItem(_ tabItem: NSTabViewItem) {
         guard let tv = _telnetView else { return }
-        tabView(tv, willClose: tabItem)
-        if let connection = tabItem.connection {
-            connection.terminal?.hasMessage = false
-            connection.close()
-        }
+        tabItem.connection?.terminal?.hasMessage = false
+        // YLView.removeTabViewItem already dispatches willClose, didClose (which closes connection once),
+        // and tabViewDidChangeNumberOfTabViewItems.
         tv.removeTabViewItem(tabItem)
-        tabView(tv, didClose: tabItem)
     }
-    
+
     @MainActor
     @objc public func closeOtherTabs(except keepItem: NSTabViewItem) {
         guard let tv = _telnetView else { return }
-        let allItems = tv.tabViewItems
-        for item in allItems where item != keepItem {
+        let otherItems = tv.tabViewItems.filter { $0 != keepItem }
+        guard !otherItems.isEmpty else { return }
+
+        let connectedCount = otherItems.filter { $0.connection?.connected == true }.count
+        let confirm = (UserDefaults.standard.object(forKey: "ConfirmOnClose") as? Bool) ?? true
+
+        if confirm && connectedCount > 0, let window = _mainWindow {
+            let alert = NSAlert()
+            alert.messageText = NSLocalizedString("Are you sure you want to close the other tabs?", comment: "Sheet Title")
+            alert.informativeText = String(
+                format: NSLocalizedString("There are %d active connections in the other tabs. Closing them will disconnect those sessions.", comment: "Sheet Message"),
+                connectedCount
+            )
+            alert.addButton(withTitle: NSLocalizedString("Close Other Tabs", comment: "Default Button"))
+            alert.addButton(withTitle: NSLocalizedString("Cancel", comment: "Cancel Button"))
+
+            alert.beginSheetModal(for: window) { [weak self] response in
+                if response == .alertFirstButtonReturn {
+                    self?.performCloseOtherTabs(otherItems, keeping: keepItem)
+                }
+            }
+        } else {
+            performCloseOtherTabs(otherItems, keeping: keepItem)
+        }
+    }
+
+    private func performCloseOtherTabs(_ itemsToClose: [NSTabViewItem], keeping keepItem: NSTabViewItem) {
+        guard let tv = _telnetView else { return }
+        for item in itemsToClose {
             performCloseTabViewItem(item)
         }
-        tv.selectTabViewItem(keepItem)
-        refreshTabLabelNumber(tv)
-        AppState.shared.syncTabs(from: tv)
+        if tv.tabViewItems.contains(keepItem) {
+            tv.selectTabViewItem(keepItem)
+        }
     }
-    
+
     @MainActor
     @objc public func moveTab(fromIndex: Int, toIndex: Int) {
         guard let tv = _telnetView else { return }
+        // YLView.moveTab invokes tabViewDidChangeNumberOfTabViewItems, which refreshes labels, syncs tabs, and persists sessions.
         tv.moveTab(fromIndex: fromIndex, toIndex: toIndex)
-        refreshTabLabelNumber(tv)
-        AppState.shared.syncTabs(from: tv)
     }
-    
+
     @IBAction public func editSites(_ sender: Any?) {
         AppState.shared.openSitesWindowAction?()
     }
-    
+
     @IBAction public func autoLogin(_ sender: Any?) {
         guard let conn = _telnetView?.frontMostConnection() else { return }
         guard let site = conn.site?.copySite() else { return }
-        
+
         if conn.connected {
             let account = site.account
             let password = site.password
@@ -313,36 +307,15 @@ extension YLController {
             }
         }
     }
-    
+
     public func setShowHiddenText(_ show: Bool) {
         let config = YLLGlobalConfig.sharedInstance()
         if config.showHiddenText != show {
             config.showHiddenText = show
-        }
-        _telnetView?.refreshHiddenRegion()
-        _telnetView?.updateBackedImage()
-        _telnetView?.needsDisplay = true
-    }
-    
-    @IBAction public func showHiddenText(_ sender: Any?) {
-        var show: Bool
-        if let menuItem = sender as? NSMenuItem {
-            show = menuItem.state == .off
-        } else if let control = sender as? NSControl {
-            show = control.integerValue != 0
-        } else if let boolVal = sender as? Bool {
-            show = boolVal
         } else {
-            show = false
-        }
-        setShowHiddenText(show)
-    }
-    
-    @IBAction public func openPreferencesWindow(_ sender: Any?) {
-        if #available(macOS 13, *) {
-            NSApp.sendAction(NSSelectorFromString("showSettingsWindow:"), to: nil, from: nil)
-        } else {
-            NSApp.sendAction(NSSelectorFromString("showPreferencesWindow:"), to: nil, from: nil)
+            _telnetView?.refreshHiddenRegion()
+            _telnetView?.updateBackedImage()
+            _telnetView?.needsDisplay = true
         }
     }
 }

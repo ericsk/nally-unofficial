@@ -1,37 +1,67 @@
 import SwiftUI
 import AppKit
+import os
+
+private let preferencesLogger = Logger(subsystem: "org.yllan.Nally", category: "Preferences")
 
 struct PreferencesView: View {
     @Bindable var config = YLLGlobalConfig.sharedInstance()
-    
-    // Bind to AppStorage for standard Cocoa UserDefaults keys
+
     @AppStorage("ConfirmOnClose") var confirmOnClose: Bool = true
     @AppStorage("RestoreConnection") var restoreConnection: Bool = false
-    @AppStorage("AppTheme") var appThemeRaw: String = AppTheme.system.rawValue
-    
+
     var body: some View {
-        TabView {
-            GeneralPreferencesView(config: config, confirmOnClose: $confirmOnClose, restoreConnection: $restoreConnection)
-                .tabItem {
-                    Label("General", systemImage: "gearshape")
+        Group {
+            if #available(macOS 15.0, *) {
+                TabView {
+                    Tab("General", systemImage: "gearshape") {
+                        GeneralPreferencesView(
+                            config: config,
+                            confirmOnClose: $confirmOnClose,
+                            restoreConnection: $restoreConnection
+                        )
+                    }
+
+                    Tab("Connection", systemImage: "network") {
+                        ConnectionPreferencesView(config: config)
+                    }
+
+                    Tab("Fonts", systemImage: "textformat") {
+                        FontPreferencesView(config: config)
+                    }
+
+                    Tab("Colors", systemImage: "paintpalette") {
+                        ColorPreferencesView(config: config)
+                    }
                 }
-            
-            ConnectionPreferencesView(config: config)
-                .tabItem {
-                    Label("Connection", systemImage: "network")
+            } else {
+                TabView {
+                    GeneralPreferencesView(
+                        config: config,
+                        confirmOnClose: $confirmOnClose,
+                        restoreConnection: $restoreConnection
+                    )
+                    .tabItem {
+                        Label("General", systemImage: "gearshape")
+                    }
+
+                    ConnectionPreferencesView(config: config)
+                        .tabItem {
+                            Label("Connection", systemImage: "network")
+                        }
+
+                    FontPreferencesView(config: config)
+                        .tabItem {
+                            Label("Fonts", systemImage: "textformat")
+                        }
+
+                    ColorPreferencesView(config: config)
+                        .tabItem {
+                            Label("Colors", systemImage: "paintpalette")
+                        }
                 }
-            
-            FontPreferencesView(config: config)
-                .tabItem {
-                    Label("Fonts", systemImage: "textformat")
-                }
-            
-            ColorPreferencesView(config: config)
-                .tabItem {
-                    Label("Colors", systemImage: "paintpalette")
-                }
+            }
         }
-        .preferredColorScheme(AppTheme(rawValue: appThemeRaw)?.colorScheme)
         .frame(width: 620, height: 480)
         .padding(8)
     }
@@ -47,7 +77,7 @@ struct GeneralPreferencesView: View {
     @AppStorage("ShowMenuBarExtra") var showMenuBarExtra: Bool = true
     @AppStorage("ImagePreviewStyle") var imagePreviewStyle: String = "popover"
     @AppStorage("EnableCmdHoverPreview") var enableCmdHoverPreview: Bool = true
-    
+
     var body: some View {
         Form {
             Section(header: Label("Appearance", systemImage: "paintbrush")) {
@@ -61,22 +91,22 @@ struct GeneralPreferencesView: View {
                     AppTheme.applyTheme(rawValue: newValue)
                 }
             }
-            
+
             Section(header: Label("Window & Sessions", systemImage: "macwindow")) {
                 Toggle("Confirm when closing windows", isOn: $confirmOnClose)
                 Toggle("Restore last connections on startup", isOn: $restoreConnection)
-                Toggle("Show menu bar status icon (MenuBarExtra)", isOn: $showMenuBarExtra)
+                Toggle("Show menu bar status icon", isOn: $showMenuBarExtra)
             }
-            
+
             Section(header: Label("Terminal Behavior & Image Preview", systemImage: "display")) {
                 Toggle("Prefer internal image previewer", isOn: $config.shouldPreferImagePreviewer)
                 if config.shouldPreferImagePreviewer {
                     Picker("Preview Style:", selection: $imagePreviewStyle) {
                         Text("Popover (Floating Overlay)").tag("popover")
-                        Text("HUD Window (Independent)").tag("window")
+                        Text("Floating Window").tag("window")
                     }
                     .pickerStyle(.segmented)
-                    Toggle("Enable Cmd + Hover quick url preview", isOn: $enableCmdHoverPreview)
+                    Toggle("Enable Cmd + Hover quick URL preview", isOn: $enableCmdHoverPreview)
                 }
                 Toggle("Enable trackpad / mouse wheel scrolling", isOn: $config.enableMouseWheelScroll)
                 Toggle("Repeat dock icon bounce animation", isOn: $config.repeatBounce)
@@ -88,7 +118,7 @@ struct GeneralPreferencesView: View {
 
 struct ConnectionPreferencesView: View {
     @Bindable var config: YLLGlobalConfig
-    
+
     var body: some View {
         Form {
             Section(header: Label("Protocol Defaults", systemImage: "network")) {
@@ -97,15 +127,15 @@ struct ConnectionPreferencesView: View {
                     Text("GBK (Simplified Chinese)").tag(YLEncoding.YLGBKEncoding)
                     Text("UTF-8 (Unicode)").tag(YLEncoding.YLUTF8Encoding)
                 }
-                
+
                 Picker("ANSI Color Key:", selection: $config.defaultANSIColorKey) {
                     Text("Ctrl-U").tag(YLANSIColorKey.YLCtrlUANSIColorKey)
                     Text("Esc + Esc").tag(YLANSIColorKey.YLEscEscEscANSIColorKey)
                 }
-                
+
                 Toggle("Enable Double-Byte Character Detection", isOn: $config.detectDoubleByte)
             }
-            
+
             Section(header: Label("Anti-Idle Keep-Alive", systemImage: "moon.zzz")) {
                 Toggle("Enable Anti-Idle keep-alive", isOn: $config.antiIdleEnabled)
                 if config.antiIdleEnabled {
@@ -115,12 +145,12 @@ struct ConnectionPreferencesView: View {
                             Spacer()
                             Text("\(config.antiIdleInterval) s")
                                 .font(.system(.body, design: .monospaced))
-                                .foregroundColor(.secondary)
+                                .foregroundStyle(.secondary)
                         }
                     }
                 }
             }
-            
+
             Section(header: Label("Default URL Scheme Handlers", systemImage: "arrow.triangle.branch")) {
                 AppPicker(scheme: "telnet")
                 AppPicker(scheme: "ssh")
@@ -132,51 +162,85 @@ struct ConnectionPreferencesView: View {
 
 struct FontPreferencesView: View {
     @Bindable var config: YLLGlobalConfig
-    
+    @State private var draftCellWidth: CGFloat
+    @State private var draftCellHeight: CGFloat
+
+    init(config: YLLGlobalConfig) {
+        self.config = config
+        self._draftCellWidth = State(initialValue: config.cellWidth)
+        self._draftCellHeight = State(initialValue: config.cellHeight)
+    }
+
     var body: some View {
         Form {
             Section(header: Label("Chinese Font Settings", systemImage: "character")) {
                 FontSettingsRow(
-                    fontName: $config.chineseFontName,
-                    fontSize: $config.chineseFontSize,
+                    isChinese: true,
+                    fontName: config.chineseFontName,
+                    fontSize: config.chineseFontSize,
                     paddingLeft: $config.chineseFontPaddingLeft,
                     paddingBottom: $config.chineseFontPaddingBottom,
-                    sampleText: NSLocalizedString("Sample Traditional Chinese Text", comment: "Sample Chinese Text")
+                    sampleText: NSLocalizedString("Sample Traditional Chinese Text", comment: "Sample Chinese Text"),
+                    onSelectFont: { name, size in
+                        config.setFont(chinese: true, name: name, size: size)
+                    }
                 )
             }
-            
+
             Section(header: Label("English Font Settings", systemImage: "textformat")) {
                 FontSettingsRow(
-                    fontName: $config.englishFontName,
-                    fontSize: $config.englishFontSize,
+                    isChinese: false,
+                    fontName: config.englishFontName,
+                    fontSize: config.englishFontSize,
                     paddingLeft: $config.englishFontPaddingLeft,
                     paddingBottom: $config.englishFontPaddingBottom,
-                    sampleText: "Monaco 123 ABC"
+                    sampleText: "Monaco 123 ABC",
+                    onSelectFont: { name, size in
+                        config.setFont(chinese: false, name: name, size: size)
+                    }
                 )
             }
-            
+
             Section(header: Label("Grid Layout & Font Rendering", systemImage: "square.grid.2x2")) {
                 VStack(spacing: 8) {
                     HStack {
                         Text("Cell Width:")
                             .frame(width: 100, alignment: .leading)
-                        Slider(value: $config.cellWidth, in: 6...30, step: 0.5)
-                        Text(String(format: "%.1f px", config.cellWidth))
+                        Slider(value: $draftCellWidth, in: 6...30, step: 0.5) { editing in
+                            if !editing && config.cellWidth != draftCellWidth {
+                                config.cellWidth = draftCellWidth
+                            }
+                        }
+                        .accessibilityLabel("Cell Width")
+                        .accessibilityValue(String(format: "%.1f pixels", draftCellWidth))
+                        Text(String(format: "%.1f px", draftCellWidth))
                             .font(.system(.body, design: .monospaced))
-                            .frame(width: 55, alignment: .trailing)
+                            .frame(width: 60, alignment: .trailing)
                     }
-                    
+
                     HStack {
                         Text("Cell Height:")
                             .frame(width: 100, alignment: .leading)
-                        Slider(value: $config.cellHeight, in: 12...60, step: 0.5)
-                        Text(String(format: "%.1f px", config.cellHeight))
+                        Slider(value: $draftCellHeight, in: 12...60, step: 0.5) { editing in
+                            if !editing && config.cellHeight != draftCellHeight {
+                                config.cellHeight = draftCellHeight
+                            }
+                        }
+                        .accessibilityLabel("Cell Height")
+                        .accessibilityValue(String(format: "%.1f pixels", draftCellHeight))
+                        Text(String(format: "%.1f px", draftCellHeight))
                             .font(.system(.body, design: .monospaced))
-                            .frame(width: 55, alignment: .trailing)
+                            .frame(width: 60, alignment: .trailing)
                     }
                 }
                 .padding(.vertical, 2)
-                
+                .onChange(of: config.cellWidth) { _, newValue in
+                    draftCellWidth = newValue
+                }
+                .onChange(of: config.cellHeight) { _, newValue in
+                    draftCellHeight = newValue
+                }
+
                 Toggle("Enable Font Anti-Aliasing & Smoothing", isOn: $config.shouldSmoothFonts)
             }
         }
@@ -186,149 +250,252 @@ struct FontPreferencesView: View {
 
 struct ColorPreferencesView: View {
     @Bindable var config: YLLGlobalConfig
-    
+
     var body: some View {
         Form {
             Section(header: Label("ANSI Color Palette", systemImage: "paintpalette.fill")) {
                 ColorPickerGrid(config: config)
             }
-            
+
             Section(header: Label("Canvas Background", systemImage: "square.fill")) {
                 ColorPickerRow(labelKey: "Terminal Background:", nsColor: $config.colorBG)
             }
         }
         .formStyle(.grouped)
+        .onDisappear {
+            config.flushPendingColorSaves()
+        }
     }
 }
 
 // MARK: - Helper Subviews
 
+private struct HandlerAppOption: Identifiable, Sendable, Equatable {
+    let id: String
+    let bundleID: String
+    let name: String
+    let url: URL
+}
+
 struct AppPicker: View {
     let scheme: String
-    @State private var apps: [(id: String, name: String, url: URL)] = []
+    @State private var apps: [HandlerAppOption] = []
     @State private var selectedAppId: String = ""
-    
+    @State private var isLoading: Bool = true
+
+    private var pickerSelection: Binding<String> {
+        Binding(
+            get: { selectedAppId },
+            set: { newValue in
+                guard newValue != selectedAppId else { return }
+                selectedAppId = newValue
+                guard let appURL = apps.first(where: { $0.id == newValue })?.url else { return }
+                let targetScheme = scheme
+                NSWorkspace.shared.setDefaultApplication(at: appURL, toOpenURLsWithScheme: targetScheme) { error in
+                    if let error = error {
+                        preferencesLogger.error("Failed to set default handler for \(targetScheme, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                    }
+                }
+            }
+        )
+    }
+
     var body: some View {
-        Picker(selection: $selectedAppId) {
-            ForEach(apps, id: \.id) { app in
+        Picker(selection: pickerSelection) {
+            ForEach(apps) { app in
                 Text(app.name).tag(app.id)
             }
         } label: {
             Text("\(scheme.uppercased()) Client:")
         }
-        .onChange(of: selectedAppId) { _, newValue in
-            guard let appURL = apps.first(where: { $0.id == newValue })?.url else { return }
-            NSWorkspace.shared.setDefaultApplication(at: appURL, toOpenURLsWithScheme: scheme) { error in
-                if let error = error {
-                    NSLog("[Nally] Failed to set default handler for \(scheme): \(error)")
-                }
-            }
-        }
-        .onAppear {
-            loadApps()
+        .disabled(isLoading || apps.isEmpty)
+        .task(id: scheme) {
+            isLoading = true
+            let result = await Self.discoverApps(forScheme: scheme)
+            guard !Task.isCancelled else { return }
+            self.apps = result.options
+            self.selectedAppId = result.defaultID
+            self.isLoading = false
         }
     }
-    
-    private func loadApps() {
-        var list: [(id: String, name: String, url: URL)] = []
-        let ws = NSWorkspace.shared
-        if let dummyURL = URL(string: "\(scheme)://") {
-            let appURLs = ws.urlsForApplications(toOpen: dummyURL)
-            for appURL in appURLs {
-                if let bundleId = Bundle(url: appURL)?.bundleIdentifier {
-                    let name = (try? appURL.resourceValues(forKeys: [.localizedNameKey]).localizedName) ?? appURL.deletingPathExtension().lastPathComponent
-                    list.append((id: bundleId, name: name, url: appURL))
+
+    private static func discoverApps(forScheme scheme: String) async -> (options: [HandlerAppOption], defaultID: String) {
+        let nallyBundleID = Bundle.main.bundleIdentifier ?? "org.yllan.Nally"
+        let nallyURL = Bundle.main.bundleURL
+
+        return await Task.detached(priority: .userInitiated) {
+            let ws = NSWorkspace.shared
+            var byBundleID: [String: HandlerAppOption] = [:]
+
+            if let dummyURL = URL(string: "\(scheme)://") {
+                let appURLs = ws.urlsForApplications(toOpen: dummyURL)
+                for appURL in appURLs {
+                    let standardized = appURL.standardizedFileURL
+                    guard let bundleId = Bundle(url: standardized)?.bundleIdentifier, !bundleId.isEmpty else {
+                        continue
+                    }
+                    let key = bundleId.lowercased()
+                    let name = (try? standardized.resourceValues(forKeys: [.localizedNameKey]).localizedName)
+                        ?? standardized.deletingPathExtension().lastPathComponent
+                    let candidate = HandlerAppOption(id: key, bundleID: bundleId, name: name, url: standardized)
+
+                    if let existing = byBundleID[key] {
+                        if Self.appLocationPriority(standardized) < Self.appLocationPriority(existing.url) {
+                            byBundleID[key] = candidate
+                        }
+                    } else {
+                        byBundleID[key] = candidate
+                    }
                 }
             }
-        }
-        
-        let nallyId = Bundle.main.bundleIdentifier ?? ""
-        if !list.contains(where: { $0.id.lowercased() == nallyId.lowercased() }) {
-            list.append((id: nallyId, name: "Nally", url: Bundle.main.bundleURL))
-        }
-        
-        self.apps = list
-        
-        var defaultHandler: String? = nil
-        if let dummyURL = URL(string: "\(scheme)://"),
-           let appURL = NSWorkspace.shared.urlForApplication(toOpen: dummyURL) {
-            defaultHandler = Bundle(url: appURL)?.bundleIdentifier
-        }
-        
-        if let handler = defaultHandler {
-            self.selectedAppId = handler
-        } else {
-            self.selectedAppId = nallyId
-        }
+
+            let nallyKey = nallyBundleID.lowercased()
+            if byBundleID[nallyKey] == nil {
+                byBundleID[nallyKey] = HandlerAppOption(
+                    id: nallyKey,
+                    bundleID: nallyBundleID,
+                    name: "Nally",
+                    url: nallyURL.standardizedFileURL
+                )
+            }
+
+            let sorted = byBundleID.values.sorted {
+                $0.name.localizedStandardCompare($1.name) == .orderedAscending
+            }
+
+            var defaultKey = nallyKey
+            if let dummyURL = URL(string: "\(scheme)://"),
+               let defaultAppURL = ws.urlForApplication(toOpen: dummyURL),
+               let handlerBundleID = Bundle(url: defaultAppURL)?.bundleIdentifier?.lowercased(),
+               byBundleID[handlerBundleID] != nil {
+                defaultKey = handlerBundleID
+            }
+
+            return (sorted, defaultKey)
+        }.value
+    }
+
+    private nonisolated static func appLocationPriority(_ url: URL) -> Int {
+        let path = url.path
+        if path.hasPrefix("/Applications/") { return 0 }
+        if path.hasPrefix("/System/Applications/") { return 1 }
+        if path.hasPrefix("/System/Library/") { return 2 }
+        return 3
     }
 }
 
 struct FontSettingsRow: View {
-    @Binding var fontName: String
-    @Binding var fontSize: CGFloat
+    let isChinese: Bool
+    let fontName: String
+    let fontSize: CGFloat
     @Binding var paddingLeft: CGFloat
     @Binding var paddingBottom: CGFloat
     let sampleText: String
-    
+    let onSelectFont: (String, CGFloat) -> Void
+
+    @State private var draftPaddingLeft: CGFloat
+    @State private var draftPaddingBottom: CGFloat
+    @State private var ownerID = UUID()
+
+    init(
+        isChinese: Bool,
+        fontName: String,
+        fontSize: CGFloat,
+        paddingLeft: Binding<CGFloat>,
+        paddingBottom: Binding<CGFloat>,
+        sampleText: String,
+        onSelectFont: @escaping (String, CGFloat) -> Void
+    ) {
+        self.isChinese = isChinese
+        self.fontName = fontName
+        self.fontSize = fontSize
+        self._paddingLeft = paddingLeft
+        self._paddingBottom = paddingBottom
+        self.sampleText = sampleText
+        self.onSelectFont = onSelectFont
+        self._draftPaddingLeft = State(initialValue: paddingLeft.wrappedValue)
+        self._draftPaddingBottom = State(initialValue: paddingBottom.wrappedValue)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text("\(fontName) - \(Int(fontSize))pt")
-                        .font(.system(size: 13, weight: .semibold))
-                    
+                        .font(.subheadline.weight(.semibold))
+
                     Text(sampleText)
                         .font(.custom(fontName, size: max(10, fontSize)))
                         .lineLimit(1)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(Color.black.opacity(0.85))
-                        .foregroundColor(.green)
-                        .cornerRadius(4)
+                        .foregroundStyle(.green)
+                        .clipShape(.rect(cornerRadius: 4))
                 }
-                
+
                 Spacer()
-                
+
                 Button("Choose Font...") {
                     openFontPanel()
                 }
                 .buttonStyle(.bordered)
             }
-            
+
             VStack(spacing: 6) {
                 HStack {
                     Text("Left Offset:")
                         .font(.caption)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                         .frame(width: 90, alignment: .leading)
-                    Slider(value: $paddingLeft, in: -10...10, step: 0.5)
-                    Text(String(format: "%.1f", paddingLeft))
+                    Slider(value: $draftPaddingLeft, in: -10...10, step: 0.5) { editing in
+                        if !editing && paddingLeft != draftPaddingLeft {
+                            paddingLeft = draftPaddingLeft
+                        }
+                    }
+                    .accessibilityLabel(isChinese ? "Chinese Font Left Offset" : "English Font Left Offset")
+                    .accessibilityValue(String(format: "%.1f", draftPaddingLeft))
+                    Text(String(format: "%.1f", draftPaddingLeft))
                         .font(.system(.caption, design: .monospaced))
                         .frame(width: 40, alignment: .trailing)
                 }
-                
+
                 HStack {
                     Text("Bottom Offset:")
                         .font(.caption)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                         .frame(width: 90, alignment: .leading)
-                    Slider(value: $paddingBottom, in: -10...10, step: 0.5)
-                    Text(String(format: "%.1f", paddingBottom))
+                    Slider(value: $draftPaddingBottom, in: -10...10, step: 0.5) { editing in
+                        if !editing && paddingBottom != draftPaddingBottom {
+                            paddingBottom = draftPaddingBottom
+                        }
+                    }
+                    .accessibilityLabel(isChinese ? "Chinese Font Bottom Offset" : "English Font Bottom Offset")
+                    .accessibilityValue(String(format: "%.1f", draftPaddingBottom))
+                    Text(String(format: "%.1f", draftPaddingBottom))
                         .font(.system(.caption, design: .monospaced))
                         .frame(width: 40, alignment: .trailing)
                 }
             }
+            .onChange(of: paddingLeft) { _, newValue in
+                draftPaddingLeft = newValue
+            }
+            .onChange(of: paddingBottom) { _, newValue in
+                draftPaddingBottom = newValue
+            }
         }
         .padding(.vertical, 4)
+        .onDisappear {
+            FontPanelBridge.shared.clear(ownerID: ownerID)
+        }
     }
-    
+
     private func openFontPanel() {
         let fontManager = NSFontManager.shared
         fontManager.target = FontPanelBridge.shared
         fontManager.action = #selector(FontPanelBridge.changeFont(_:))
-        FontPanelBridge.shared.activeFontNameBinding = $fontName
-        FontPanelBridge.shared.activeFontSizeBinding = $fontSize
-        
+        FontPanelBridge.shared.activate(ownerID: ownerID, handler: onSelectFont)
+
         if let font = NSFont(name: fontName, size: fontSize) {
             fontManager.setSelectedFont(font, isMultiple: false)
         }
@@ -339,12 +506,12 @@ struct FontSettingsRow: View {
 struct ColorPickerRow: View {
     let labelKey: LocalizedStringKey
     @Binding var nsColor: NSColor?
-    
+
     var body: some View {
         ColorPicker(selection: Binding<Color>(
             get: {
                 if let c = nsColor {
-                    return Color(c)
+                    return Color(nsColor: c)
                 }
                 return Color.black
             },
@@ -354,12 +521,13 @@ struct ColorPickerRow: View {
         )) {
             HStack(spacing: 6) {
                 Circle()
-                    .fill(nsColor != nil ? Color(nsColor!) : Color.black)
+                    .fill(nsColor.map { Color(nsColor: $0) } ?? Color.black)
                     .frame(width: 10, height: 10)
                     .overlay(Circle().stroke(Color.secondary.opacity(0.5), lineWidth: 1))
-                
+                    .accessibilityHidden(true)
+
                 Text(labelKey)
-                    .font(.system(size: 12))
+                    .font(.callout)
             }
         }
     }
@@ -367,38 +535,38 @@ struct ColorPickerRow: View {
 
 struct ColorPickerGrid: View {
     @Bindable var config: YLLGlobalConfig
-    
+
     let columns = [
         GridItem(.flexible(), spacing: 16),
         GridItem(.flexible(), spacing: 16)
     ]
-    
+
     var body: some View {
         LazyVGrid(columns: columns, spacing: 10) {
             Group {
                 ColorPickerRow(labelKey: "Black", nsColor: $config.colorBlack)
                 ColorPickerRow(labelKey: "Black (Bright)", nsColor: $config.colorBlackHilite)
-                
+
                 ColorPickerRow(labelKey: "Red", nsColor: $config.colorRed)
                 ColorPickerRow(labelKey: "Red (Bright)", nsColor: $config.colorRedHilite)
-                
+
                 ColorPickerRow(labelKey: "Green", nsColor: $config.colorGreen)
                 ColorPickerRow(labelKey: "Green (Bright)", nsColor: $config.colorGreenHilite)
-                
+
                 ColorPickerRow(labelKey: "Yellow", nsColor: $config.colorYellow)
                 ColorPickerRow(labelKey: "Yellow (Bright)", nsColor: $config.colorYellowHilite)
             }
-            
+
             Group {
                 ColorPickerRow(labelKey: "Blue", nsColor: $config.colorBlue)
                 ColorPickerRow(labelKey: "Blue (Bright)", nsColor: $config.colorBlueHilite)
-                
+
                 ColorPickerRow(labelKey: "Magenta", nsColor: $config.colorMagenta)
                 ColorPickerRow(labelKey: "Magenta (Bright)", nsColor: $config.colorMagentaHilite)
-                
+
                 ColorPickerRow(labelKey: "Cyan", nsColor: $config.colorCyan)
                 ColorPickerRow(labelKey: "Cyan (Bright)", nsColor: $config.colorCyanHilite)
-                
+
                 ColorPickerRow(labelKey: "White", nsColor: $config.colorWhite)
                 ColorPickerRow(labelKey: "White (Bright)", nsColor: $config.colorWhiteHilite)
             }
@@ -413,18 +581,29 @@ struct ColorPickerGrid: View {
 @objcMembers
 class FontPanelBridge: NSObject {
     static let shared = FontPanelBridge()
-    
-    var activeFontNameBinding: Binding<String>?
-    var activeFontSizeBinding: Binding<CGFloat>?
-    
+
+    private var activeOwnerID: UUID?
+    private var onSelectFont: ((String, CGFloat) -> Void)?
+
+    func activate(ownerID: UUID, handler: @escaping (String, CGFloat) -> Void) {
+        self.activeOwnerID = ownerID
+        self.onSelectFont = handler
+    }
+
+    func clear(ownerID: UUID) {
+        guard activeOwnerID == ownerID else { return }
+        activeOwnerID = nil
+        onSelectFont = nil
+        if NSFontManager.shared.target === self {
+            NSFontManager.shared.target = nil
+        }
+    }
+
     @objc func changeFont(_ sender: Any?) {
-        guard let fontManager = sender as? NSFontManager else { return }
+        guard let fontManager = sender as? NSFontManager,
+              let onSelectFont else { return }
         let selectedFont = fontManager.selectedFont ?? NSFont.systemFont(ofSize: NSFont.systemFontSize)
         let converted = fontManager.convert(selectedFont)
-        
-        activeFontNameBinding?.wrappedValue = converted.fontName
-        activeFontSizeBinding?.wrappedValue = converted.pointSize
-        
-        YLLGlobalConfig.sharedInstance().refreshFont()
+        onSelectFont(converted.fontName, converted.pointSize)
     }
 }

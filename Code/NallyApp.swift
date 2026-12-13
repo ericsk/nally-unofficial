@@ -8,7 +8,6 @@
 
 import SwiftUI
 import Cocoa
-import Combine
 import SwiftData
 import UniformTypeIdentifiers
 
@@ -18,7 +17,7 @@ extension NSTabViewItem {
         get { identifier as? YLConnection }
         set { identifier = newValue }
     }
-    
+
     @MainActor
     public var terminal: YLTerminal? {
         connection?.terminal
@@ -33,24 +32,24 @@ public struct TabInfo: Hashable, Identifiable {
     public let icon: NSImage?
     public let isSelected: Bool
     public let tabItem: NSTabViewItem
-    
+
     @MainActor
     public var connection: YLConnection? {
         tabItem.connection
     }
-    
+
     @MainActor
     public var terminal: YLTerminal? {
         tabItem.terminal
     }
-    
+
     public static func == (lhs: TabInfo, rhs: TabInfo) -> Bool {
         return lhs.tabItem == rhs.tabItem &&
                lhs.label == rhs.label &&
                lhs.icon == rhs.icon &&
                lhs.isSelected == rhs.isSelected
     }
-    
+
     public func hash(into hasher: inout Hasher) {
         hasher.combine(tabItem)
         hasher.combine(label)
@@ -59,81 +58,129 @@ public struct TabInfo: Hashable, Identifiable {
     }
 }
 
+private struct TabDragPayload: Codable, Transferable, Sendable {
+    static let processToken = UUID()
+
+    let token: UUID
+    let tabIndex: Int
+
+    init(tabIndex: Int) {
+        self.token = Self.processToken
+        self.tabIndex = tabIndex
+    }
+
+    var isFromCurrentProcess: Bool {
+        token == Self.processToken
+    }
+
+    static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType: .data)
+    }
+}
+
 @MainActor
 @Observable
-public class AppState: NSObject {
+public final class AppState {
     public static let shared = AppState()
-    
-    public let controller: YLController
-    public let exifController: YLExifController
-    
+
+    @ObservationIgnored public let controller: YLController
+    @ObservationIgnored public let exifController: YLExifController
+
     public var addressText: String = ""
     public var focusAddressBar: Bool = false
-    public var openSitesWindowAction: (() -> Void)?
-    
-    public var termWidth: CGFloat = 960
-    public var termHeight: CGFloat = 576
-    
-    // SwiftUI Tab Bar state
+    @ObservationIgnored public var openSitesWindowAction: (() -> Void)?
+    @ObservationIgnored public var openMainWindowAction: (() -> Void)?
+
+    // SwiftUI Tab Bar & Command state
     public var tabs: [TabInfo] = []
-    public var selectedTab: NSTabViewItem?
-    private var connectionCancellables = Set<AnyCancellable>()
-    
-    public override init() {
+    public var isActiveTabConnected: Bool = false
+    public var hasActiveTerminal: Bool = false
+    public var activeTabEncoding: YLEncoding = .YLBig5Encoding
+
+    // External ssh:// URL confirmation gate
+    public var pendingExternalSSHURL: URL?
+
+    public var hasTabs: Bool {
+        !tabs.isEmpty
+    }
+
+    public var tabCount: Int {
+        tabs.count
+    }
+
+    @ObservationIgnored private var lastSelectedTabID: ObjectIdentifier?
+    @ObservationIgnored private var stateObserver: NSObjectProtocol?
+
+    public init() {
         let exif = YLExifController()
         let ctrl = YLController()
-        
+
         ctrl._exifController = exif
-        
+
         self.exifController = exif
         self.controller = ctrl
-        
-        super.init()
-        
+
         // 1. Setup controllers programmatically
         ctrl.setupProgrammatically()
-        
-        // 2. Precreate YLView & YLMarkedTextView
+
+        // 2. Precreate YLView & YLMarkedTextView (YLView.init already configures itself)
         let telnetView = YLView(frame: .zero)
         let markedTextView = YLMarkedTextView(frame: .zero)
         telnetView._textField = markedTextView
         telnetView.addSubview(markedTextView)
-        telnetView.configure()
         ctrl._telnetView = telnetView
-        
-        // Directly set YLController as delegate of the NSTabView
         telnetView.delegate = ctrl
-        
-        updateDimensions()
-        
-        NotificationCenter.default.publisher(for: YLConnection.stateDidChangeNotification)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                guard let self = self, let tv = self.controller.telnetView() as? YLView else { return }
-                self.syncTabs(from: tv)
+
+        stateObserver = NotificationCenter.default.addObserver(
+            forName: YLConnection.stateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, let tv = self.controller.telnetView() as? YLView else { return }
+                self.syncTabs(from: tv, updateAddressText: false)
+                self.controller.updateAntiIdleTimerState()
+                self.controller.updateBlinkTimerState()
             }
-            .store(in: &connectionCancellables)
-    }
-    
-    public func updateDimensions() {
-        let globalConfig = YLLGlobalConfig.sharedInstance()
-        self.termWidth = globalConfig.cellWidth * CGFloat(globalConfig.column)
-        self.termHeight = globalConfig.cellHeight * CGFloat(globalConfig.row)
-    }
-    
-    public func handleURL(_ url: URL) {
-        var address = url.absoluteString
-        if url.scheme == "bbs" {
-            address = address.replacingOccurrences(of: "bbs://", with: "")
         }
-        let finalAddress = controller.connect(toAddressString: address)
-        self.addressText = finalAddress
     }
-    
-    public func syncTabs(from telnetView: YLView) {
+
+    public func handleURL(_ url: URL) {
+        guard let scheme = url.scheme?.lowercased() else { return }
+        switch scheme {
+        case "ssh":
+            pendingExternalSSHURL = url
+        case "telnet", "bbs":
+            var address = url.absoluteString
+            if scheme == "bbs", address.lowercased().hasPrefix("bbs://") {
+                address = String(address.dropFirst(6))
+            }
+            let finalAddress = controller.connect(toAddressString: address)
+            if !finalAddress.isEmpty {
+                self.addressText = finalAddress
+            }
+        default:
+            break
+        }
+    }
+
+    public func confirmPendingExternalSSHURL() {
+        guard let url = pendingExternalSSHURL else { return }
+        pendingExternalSSHURL = nil
+        let finalAddress = controller.connect(toAddressString: url.absoluteString)
+        if !finalAddress.isEmpty {
+            self.addressText = finalAddress
+        }
+    }
+
+    public func cancelPendingExternalSSHURL() {
+        pendingExternalSSHURL = nil
+    }
+
+    public func syncTabs(from telnetView: YLView, updateAddressText: Bool = false) {
         let items = telnetView.tabViewItems
         let selected = telnetView.selectedTabViewItem
-        
+
         self.tabs = items.map { item in
             let conn = item.connection
             return TabInfo(
@@ -143,10 +190,25 @@ public class AppState: NSObject {
                 tabItem: item
             )
         }
-        self.selectedTab = selected
-        
-        if let conn = selected?.connection {
-            self.addressText = conn.connectionAddress ?? ""
+
+        let selectedConn = selected?.connection
+        let selectedTerminal = selectedConn?.terminal
+        self.isActiveTabConnected = selectedConn?.connected ?? false
+        self.hasActiveTerminal = selectedTerminal != nil
+        if let encoding = selectedTerminal?.encoding {
+            self.activeTabEncoding = encoding
+        }
+
+        let newSelectedID = selected.map(ObjectIdentifier.init)
+        let selectionChanged = newSelectedID != lastSelectedTabID
+        lastSelectedTabID = newSelectedID
+
+        if updateAddressText || selectionChanged {
+            if let conn = selectedConn {
+                self.addressText = conn.connectionAddress ?? ""
+            } else if selectionChanged {
+                self.addressText = ""
+            }
         }
     }
 }
@@ -155,165 +217,153 @@ public class AppState: NSObject {
 struct NallyApp: App {
     @NSApplicationDelegateAdaptor(NallyAppDelegate.self) var appDelegate
     @State private var appState = AppState.shared
-    @AppStorage("AppTheme") var appThemeRaw: String = AppTheme.system.rawValue
     @AppStorage("ShowMenuBarExtra") var showMenuBarExtra: Bool = true
-    
+
     var body: some Scene {
         Window("Nally", id: "main") {
-            Group {
-                if let container = appState.controller.modelContainer {
-                    MainSwiftUIWindowView(appState: appState)
-                        .modelContainer(container)
-                } else {
-                    MainSwiftUIWindowView(appState: appState)
-                }
-            }
-            .preferredColorScheme(AppTheme(rawValue: appThemeRaw)?.colorScheme)
+            MainSwiftUIWindowView(appState: appState)
+                .modelContainer(appState.controller.modelContainer)
         }
+        .windowToolbarStyle(.unified)
         .commands {
             NallyCommands()
         }
-        
+
         Window("Bookmarks", id: "sites") {
-            Group {
-                if let container = appState.controller.modelContainer {
-                    SitesView(
-                        controller: appState.controller,
-                        onConnect: { site in
-                            appState.controller.newConnection(with: site)
-                        },
-                        onClose: {}
-                    )
-                    .modelContainer(container)
-                } else {
-                    SitesView(
-                        controller: appState.controller,
-                        onConnect: { site in
-                            appState.controller.newConnection(with: site)
-                        },
-                        onClose: {}
-                    )
+            SitesView(
+                controller: appState.controller,
+                onConnect: { site in
+                    appState.openMainWindowAction?()
+                    appState.controller.newConnection(with: site)
                 }
-            }
-            .preferredColorScheme(AppTheme(rawValue: appThemeRaw)?.colorScheme)
+            )
+            .modelContainer(appState.controller.modelContainer)
         }
-        .windowResizability(.contentSize)
-        
+        .defaultSize(width: 680, height: 480)
+
         Settings {
             PreferencesView()
-                .preferredColorScheme(AppTheme(rawValue: appThemeRaw)?.colorScheme)
         }
-        
+
         MenuBarExtra("Nally", systemImage: "terminal.fill", isInserted: $showMenuBarExtra) {
             MenuBarQuickConnectView(appState: appState)
+                .modelContainer(appState.controller.modelContainer)
         }
     }
 }
 
 struct MenuBarQuickConnectView: View {
     var appState: AppState
+    @Query(sort: \YLSite.name) private var sites: [YLSite]
     @Environment(\.openWindow) private var openWindow
-    @Environment(\.openSettings) private var openSettings
-    
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("Nally Quick Connect")
-                .font(.system(size: 11, weight: .bold))
-                .foregroundColor(.secondary)
-                .padding(.horizontal, 8)
-                .padding(.top, 4)
-            
-            Divider()
-            
-            ForEach(appState.controller.sitesList) { site in
-                Button(action: {
+        Section("Quick Connect") {
+            ForEach(sites) { site in
+                Button {
                     NSApp.activate()
                     openWindow(id: "main")
                     appState.controller._mainWindow?.makeKeyAndOrderFront(nil)
                     appState.controller.newConnection(with: site)
-                }) {
-                    HStack {
-                        Image(systemName: site.address.lowercased().hasPrefix("ssh://") ? "lock.shield.fill" : "network")
-                        Text(site.name.isEmpty ? site.address : site.name)
-                    }
+                } label: {
+                    Label(
+                        site.name.isEmpty ? site.address : site.name,
+                        systemImage: site.address.lowercased().hasPrefix("ssh://") ? "lock.shield.fill" : "network"
+                    )
                 }
             }
-            
-            Divider()
-            
-            Button(action: {
-                NSApp.activate()
-                openWindow(id: "main")
-                if let window = appState.controller._mainWindow {
-                    window.makeKeyAndOrderFront(nil)
-                }
-            }) {
-                Label("Open Main Window", systemImage: "macwindow")
-            }
-            
-            Button(action: {
-                NSApp.activate()
-                openWindow(id: "sites")
-            }) {
-                Label("Bookmarks (Cmd+B)", systemImage: "bookmark")
-            }
-            
-            Button(action: {
-                NSApp.activate()
-                openSettings()
-            }) {
-                Label("Preferences... (Cmd+,)", systemImage: "gearshape")
-            }
-            
-            Divider()
-            
-            Button(action: {
-                NSApp.terminate(nil)
-            }) {
-                Label("Quit Nally", systemImage: "power")
-            }
+        }
+
+        Divider()
+
+        Button {
+            NSApp.activate()
+            openWindow(id: "main")
+            appState.controller._mainWindow?.makeKeyAndOrderFront(nil)
+        } label: {
+            Label("Open Main Window", systemImage: "macwindow")
+        }
+
+        Button {
+            NSApp.activate()
+            openWindow(id: "sites")
+        } label: {
+            Label("Bookmarks...", systemImage: "bookmark")
+        }
+
+        SettingsLink {
+            Label("Settings...", systemImage: "gearshape")
+        }
+
+        Divider()
+
+        Button {
+            NSApp.terminate(nil)
+        } label: {
+            Label("Quit Nally", systemImage: "power")
         }
     }
 }
 
 struct NallyTabBarView: View {
     var appState: AppState
-    @State private var draggedTab: TabInfo?
-    
+
     var body: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: 4) {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 3) {
-                    ForEach(Array(appState.tabs.enumerated()), id: \.element.id) { index, tab in
+                HStack(spacing: 4) {
+                    ForEach(appState.tabs) { tab in
+                        let tabIndex = appState.tabs.firstIndex(where: { $0.id == tab.id }) ?? 0
                         SingleTabItemView(tab: tab, appState: appState)
-                            .onDrag {
-                                self.draggedTab = tab
-                                return NSItemProvider(object: tab.label as NSString)
+                            .draggable(TabDragPayload(tabIndex: tabIndex))
+                            .dropDestination(for: TabDragPayload.self) { payloads, _ in
+                                guard let payload = payloads.first,
+                                      payload.isFromCurrentProcess,
+                                      let targetIndex = appState.tabs.firstIndex(where: { $0.id == tab.id }),
+                                      payload.tabIndex != targetIndex else {
+                                    return false
+                                }
+                                withAnimation(.default) {
+                                    appState.controller.moveTab(fromIndex: payload.tabIndex, toIndex: targetIndex)
+                                }
+                                return true
                             }
-                            .onDrop(of: [UTType.text], delegate: TabDropDelegate(item: tab, tabs: appState.tabs, draggedItem: $draggedTab, controller: appState.controller))
                     }
                 }
-                .padding(.horizontal, 4)
-                .padding(.vertical, 2)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
             }
-            
-            Spacer()
-            
-            // "+" Button to open a new tab
-            Button(action: {
+
+            Spacer(minLength: 4)
+
+            Button {
                 appState.controller.newTab(nil)
-            }) {
+            } label: {
                 Image(systemName: "plus")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(.primary.opacity(0.8))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
                     .padding(5)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .padding(.trailing, 6)
             .help("New Connection (Cmd+T)")
+            .accessibilityLabel("New Connection Tab")
         }
-        .frame(height: 26)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .frame(minHeight: YLController.tabBarHeight)
+        .modifier(TabBarChromeModifier())
+    }
+}
+
+private struct TabBarChromeModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            content
+                .background(.ultraThinMaterial)
+        } else {
+            content
+                .background(Color(nsColor: .windowBackgroundColor))
+        }
     }
 }
 
@@ -321,83 +371,98 @@ struct SingleTabItemView: View {
     let tab: TabInfo
     var appState: AppState
     @State private var isHovered = false
-    
+
+    private var connectionStatusDescription: String {
+        if tab.connection?.terminal?.hasMessage == true {
+            return NSLocalizedString("Unread message", comment: "Accessibility status")
+        }
+        return tab.connection?.connected == true
+            ? NSLocalizedString("Connected", comment: "Accessibility status")
+            : NSLocalizedString("Disconnected", comment: "Accessibility status")
+    }
+
     var body: some View {
         let isSelected = tab.isSelected
         let conn = tab.connection
         let hasMessage = conn?.terminal?.hasMessage ?? false
-        
+
         HStack(spacing: 4) {
-            // Message dot or connection icon
-            if hasMessage {
-                Circle()
-                    .fill(Color.orange)
-                    .frame(width: 6, height: 6)
-            } else if let icon = tab.icon {
-                Image(nsImage: icon)
-                    .resizable()
-                    .frame(width: 13, height: 13)
-            }
-            
-            Text(tab.label)
-                .font(.system(size: 11, weight: isSelected ? .medium : .regular))
-                .foregroundColor(isSelected ? .white : (isHovered ? .primary : .primary.opacity(0.8)))
-                .lineLimit(1)
-            
-            // Close button
-            Button(action: {
-                appState.controller.closeTabViewItem(tab.tabItem)
-            }) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 8, weight: .semibold))
-                    .foregroundColor(isSelected ? .white.opacity(0.8) : (isHovered ? .primary : .secondary))
-                    .padding(3)
+            Button {
+                if let telnetView = appState.controller.telnetView() as? YLView {
+                    telnetView.selectTabViewItem(tab.tabItem)
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    if hasMessage {
+                        Circle()
+                            .fill(Color.orange)
+                            .frame(width: 6, height: 6)
+                            .accessibilityHidden(true)
+                    } else if let icon = tab.icon {
+                        Image(nsImage: icon)
+                            .resizable()
+                            .frame(width: 13, height: 13)
+                            .accessibilityHidden(true)
+                    }
+
+                    Text(tab.label)
+                        .font(.caption.weight(isSelected ? .semibold : .regular))
+                        .foregroundStyle(isSelected ? AnyShapeStyle(.white) : AnyShapeStyle(isHovered ? .primary : .secondary))
+                        .lineLimit(1)
+                }
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(tab.label)
+            .accessibilityValue(connectionStatusDescription)
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+
+            Button {
+                appState.controller.closeTabViewItem(tab.tabItem)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(isSelected ? AnyShapeStyle(.white.opacity(0.85)) : AnyShapeStyle(isHovered ? .primary : .secondary))
+                    .padding(3)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Close \(tab.label)")
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
-        .background(
-            RoundedRectangle(cornerRadius: 5)
-                .fill(isSelected ? Color.accentColor.opacity(0.85) : (isHovered ? Color.primary.opacity(0.12) : Color.primary.opacity(0.04)))
-        )
+        .modifier(TabPillBackgroundModifier(isSelected: isSelected, isHovered: isHovered))
         .onHover { hover in
             withAnimation(.easeInOut(duration: 0.15)) {
                 isHovered = hover
             }
         }
-        .contentShape(Rectangle())
-        .onTapGesture {
-            if let telnetView = appState.controller.telnetView() as? YLView {
-                telnetView.selectTabViewItem(tab.tabItem)
-            }
-        }
         .contextMenu {
-            Button(action: {
+            Button {
                 conn?.reconnect()
-            }) {
+            } label: {
                 Label("Reconnect", systemImage: "arrow.clockwise")
             }
-            
-            Button(action: {
+
+            Button {
                 appState.controller.closeTabViewItem(tab.tabItem)
-            }) {
+            } label: {
                 Label("Close Tab", systemImage: "xmark.circle")
             }
-            
-            Button(action: {
+
+            Button {
                 appState.controller.closeOtherTabs(except: tab.tabItem)
-            }) {
+            } label: {
                 Label("Close Other Tabs", systemImage: "xmark.circle.fill")
             }
-            
+
             Divider()
-            
+
             if let addr = conn?.connectionAddress, !addr.isEmpty {
-                Button(action: {
+                Button {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(addr, forType: .string)
-                }) {
+                } label: {
                     Label("Copy Address", systemImage: "doc.on.doc")
                 }
             }
@@ -405,25 +470,88 @@ struct SingleTabItemView: View {
     }
 }
 
-struct TabDropDelegate: DropDelegate {
-    let item: TabInfo
-    let tabs: [TabInfo]
-    @Binding var draggedItem: TabInfo?
-    let controller: YLController
-    
-    func performDrop(info: DropInfo) -> Bool {
-        draggedItem = nil
-        return true
+private struct TabPillBackgroundModifier: ViewModifier {
+    let isSelected: Bool
+    let isHovered: Bool
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            content
+                .background(
+                    Capsule()
+                        .fill(isSelected ? Color.accentColor.opacity(0.85) : (isHovered ? Color.primary.opacity(0.10) : Color.clear))
+                )
+        } else {
+            content
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(isSelected ? Color.accentColor.opacity(0.85) : (isHovered ? Color.primary.opacity(0.12) : Color.primary.opacity(0.04)))
+                )
+        }
     }
-    
-    func dropEntered(info: DropInfo) {
-        guard let dragged = draggedItem,
-              dragged != item,
-              let fromIndex = tabs.firstIndex(of: dragged),
-              let toIndex = tabs.firstIndex(of: item) else { return }
-        
-        withAnimation(.default) {
-            controller.moveTab(fromIndex: fromIndex, toIndex: toIndex)
+}
+
+struct AddressBarTextField: NSViewRepresentable {
+    @Binding var text: String
+    var controller: YLController
+    var onSubmit: () -> Void
+    var onEscape: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = NSTextField(string: text)
+        field.placeholderString = NSLocalizedString("Go to this address", comment: "Address bar placeholder")
+        field.bezelStyle = .roundedBezel
+        field.usesSingleLineMode = true
+        field.lineBreakMode = .byTruncatingTail
+        field.delegate = context.coordinator
+        field.setAccessibilityLabel(NSLocalizedString("Address bar", comment: "Accessibility label"))
+        controller.addressTextField = field
+        return field
+    }
+
+    func updateNSView(_ nsView: NSTextField, context: Context) {
+        context.coordinator.parent = self
+        if controller.addressTextField !== nsView {
+            controller.addressTextField = nsView
+        }
+        let isComposing = (nsView.currentEditor() as? NSTextView)?.hasMarkedText() ?? false
+        if nsView.stringValue != text, !isComposing {
+            nsView.stringValue = text
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: AddressBarTextField
+
+        init(parent: AddressBarTextField) {
+            self.parent = parent
+        }
+
+        func controlTextDidChange(_ obj: Notification) {
+            guard let field = obj.object as? NSTextField else { return }
+            if parent.text != field.stringValue {
+                parent.text = field.stringValue
+            }
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+                if let field = control as? NSTextField, parent.text != field.stringValue {
+                    parent.text = field.stringValue
+                }
+                parent.onSubmit()
+                return true
+            }
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+                parent.onEscape()
+                return true
+            }
+            return false
         }
     }
 }
@@ -431,69 +559,81 @@ struct TabDropDelegate: DropDelegate {
 struct MainSwiftUIWindowView: View {
     var appState: AppState
     @Bindable var config = YLLGlobalConfig.sharedInstance()
-    @FocusState private var isAddressBarFocused: Bool
     @Environment(\.openWindow) private var openWindow
-    
+
     var body: some View {
         VStack(spacing: 0) {
             NallyTabBarView(appState: appState)
-            
+
             MainContentView(controller: appState.controller)
         }
         .background(Color.black)
-        .toolbar {
+        .focusedValue(
+            \.mainWindowActions,
+            MainWindowFocusActions(
+                closeCurrentTab: { appState.controller.closeTab(nil) },
+                hasTabs: appState.hasTabs
+            )
+        )
+        .toolbar(id: "main") {
             ToolbarItem(id: "sites") {
-                Button(action: {
+                Button {
                     appState.controller.editSites(nil)
-                }) {
+                } label: {
                     Label("Sites", systemImage: "bookmark")
                 }
                 .help("Manage Sites")
             }
-            
-            ToolbarItem(id: "address") {
-                HStack {
-                    TextField("Go to this address", text: Bindable(appState).addressText, onCommit: {
-                        let finalAddress = appState.controller.connect(toAddressString: appState.addressText)
-                        appState.addressText = finalAddress
-                    })
-                    .focused($isAddressBarFocused)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 280)
-                }
+
+            if #available(macOS 26.0, *) {
+                ToolbarSpacer(.fixed)
             }
-            
+
+            ToolbarItem(id: "address") {
+                AddressBarTextField(
+                    text: Bindable(appState).addressText,
+                    controller: appState.controller,
+                    onSubmit: {
+                        let finalAddress = appState.controller.connect(toAddressString: appState.addressText)
+                        if !finalAddress.isEmpty {
+                            appState.addressText = finalAddress
+                        }
+                    },
+                    onEscape: {
+                        appState.controller.focusTerminalView()
+                    }
+                )
+                .frame(width: 280)
+            }
+
+            if #available(macOS 26.0, *) {
+                ToolbarSpacer(.flexible)
+            }
+
             ToolbarItem(id: "doubleByte") {
                 Toggle(isOn: $config.detectDoubleByte) {
-                    Text("雙")
-                        .font(.system(size: 13, weight: .bold))
+                    Label("Double Byte", systemImage: "character.textbox")
                 }
                 .toggleStyle(.button)
                 .help("Toggle Double Byte Detection")
-                .onChange(of: config.detectDoubleByte) { _, newValue in
-                    appState.controller.setDetectDoubleByte(newValue)
-                }
             }
-            
+
             ToolbarItem(id: "showHiddenText") {
                 Toggle(isOn: $config.showHiddenText) {
-                    Image(systemName: config.showHiddenText ? "eye" : "eye.slash")
+                    Label("Hidden Text", systemImage: config.showHiddenText ? "eye" : "eye.slash")
                 }
                 .toggleStyle(.button)
                 .help("Toggle Show Hidden Text")
-                .onChange(of: config.showHiddenText) { _, newValue in
-                    appState.controller.setShowHiddenText(newValue)
-                }
             }
-            
+
             ToolbarItem(id: "login") {
-                Button(action: {
+                Button {
                     appState.controller.autoLogin(nil)
-                }) {
-                    Text("L")
-                        .font(.system(size: 13, weight: .bold))
+                } label: {
+                    Label("Auto Login", systemImage: "key.fill")
                 }
                 .help("Auto Login")
+                .disabled(!appState.isActiveTabConnected)
             }
         }
         .background(WindowAccessor { window in
@@ -502,38 +642,62 @@ struct MainSwiftUIWindowView: View {
         .onOpenURL { url in
             appState.handleURL(url)
         }
-        .onChange(of: appState.focusAddressBar) { _, newValue in
-            if newValue {
-                isAddressBarFocused = true
-                appState.focusAddressBar = false
+        .alert(
+            "Open External SSH Connection?",
+            isPresented: Binding(
+                get: { appState.pendingExternalSSHURL != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        appState.cancelPendingExternalSSHURL()
+                    }
+                }
+            ),
+            presenting: appState.pendingExternalSSHURL
+        ) { _ in
+            Button("Connect") {
+                appState.confirmPendingExternalSSHURL()
             }
+            Button("Cancel", role: .cancel) {
+                appState.cancelPendingExternalSSHURL()
+            }
+        } message: { url in
+            Text("Nally received an external request to open an SSH session to:\n\(url.absoluteString)\n\nOnly connect if you trust this destination.")
         }
         .onAppear {
             appState.openSitesWindowAction = { [openWindow] in
                 openWindow(id: "sites")
             }
+            appState.openMainWindowAction = { [openWindow] in
+                openWindow(id: "main")
+            }
         }
+    }
+}
+
+private final class WindowObserverView: NSView {
+    var onWindowChange: ((NSWindow) -> Void)?
+    private weak var lastReportedWindow: NSWindow?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard let window, window !== lastReportedWindow else { return }
+        lastReportedWindow = window
+        onWindowChange?(window)
     }
 }
 
 struct WindowAccessor: NSViewRepresentable {
     var callback: (NSWindow) -> Void
-    
+
     func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-        DispatchQueue.main.async {
-            if let window = view.window {
-                callback(window)
-            }
-        }
+        let view = WindowObserverView()
+        view.onWindowChange = callback
         return view
     }
-    
+
     func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async {
-            if let window = nsView.window {
-                callback(window)
-            }
+        if let observer = nsView as? WindowObserverView {
+            observer.onWindowChange = callback
         }
     }
 }

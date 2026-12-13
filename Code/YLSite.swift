@@ -1,6 +1,26 @@
 import Foundation
 import SwiftData
 
+public enum YLSiteSchemaV1: VersionedSchema {
+    public static var versionIdentifier: Schema.Version {
+        Schema.Version(1, 0, 0)
+    }
+
+    public static var models: [any PersistentModel.Type] {
+        [YLSite.self]
+    }
+}
+
+public enum YLSiteMigrationPlan: SchemaMigrationPlan {
+    public static var schemas: [any VersionedSchema.Type] {
+        [YLSiteSchemaV1.self]
+    }
+
+    public static var stages: [MigrationStage] {
+        []
+    }
+}
+
 @Model
 public final class YLSite: Identifiable, Codable {
     @Attribute(.unique) public var id: UUID = UUID()
@@ -11,7 +31,7 @@ public final class YLSite: Identifiable, Codable {
     public var encoding: YLEncoding = YLEncoding.YLBig5Encoding
     public var ansiColorKey: YLANSIColorKey = YLANSIColorKey.YLCtrlUANSIColorKey
     public var detectDoubleByte: Bool = true
-    
+
     enum CodingKeys: String, CodingKey {
         case id
         case name
@@ -21,7 +41,7 @@ public final class YLSite: Identifiable, Codable {
         case ansiColorKey
         case detectDoubleByte
     }
-    
+
     public init(
         id: UUID = UUID(),
         name: String = "Site Name",
@@ -41,7 +61,7 @@ public final class YLSite: Identifiable, Codable {
         self.ansiColorKey = ansiColorKey
         self.detectDoubleByte = detectDoubleByte
     }
-    
+
     public required init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
@@ -53,7 +73,7 @@ public final class YLSite: Identifiable, Codable {
         self.ansiColorKey = try container.decode(YLANSIColorKey.self, forKey: .ansiColorKey)
         self.detectDoubleByte = try container.decode(Bool.self, forKey: .detectDoubleByte)
     }
-    
+
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(id, forKey: .id)
@@ -64,18 +84,18 @@ public final class YLSite: Identifiable, Codable {
         try container.encode(ansiColorKey, forKey: .ansiColorKey)
         try container.encode(detectDoubleByte, forKey: .detectDoubleByte)
     }
-    
+
     public static func site() -> YLSite {
         return YLSite()
     }
-    
+
     public static func site(withDictionary dict: [String: Any]) -> YLSite {
         let s = YLSite()
         s.name = dict["name"] as? String ?? ""
         s.address = dict["address"] as? String ?? ""
         s.account = dict["account"] as? String ?? ""
         s.password = dict["password"] as? String ?? ""
-        
+
         if let enc = dict["encoding"] as? NSNumber {
             s.encoding = YLEncoding(rawValue: enc.uint16Value) ?? .YLBig5Encoding
         }
@@ -87,11 +107,11 @@ public final class YLSite: Identifiable, Codable {
         }
         return s
     }
-    
+
     public var description: String {
         return "\(name):\(address)"
     }
-    
+
     public func copySite() -> YLSite {
         return YLSite(
             name: name,

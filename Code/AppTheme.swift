@@ -1,7 +1,7 @@
 import Cocoa
 import SwiftUI
 
-public enum AppTheme: String, CaseIterable, Identifiable {
+public enum AppTheme: String, CaseIterable, Identifiable, Sendable {
     case system = "System"
     case light = "Light"
     case dark = "Dark"
@@ -44,6 +44,6 @@ public enum AppTheme: String, CaseIterable, Identifiable {
     @MainActor
     public static func applyTheme(rawValue: String) {
         let theme = AppTheme(rawValue: rawValue) ?? .system
-        NSApp.appearance = theme.nsAppearance
+        NSApp?.appearance = theme.nsAppearance
     }
 }
