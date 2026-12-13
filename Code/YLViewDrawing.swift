@@ -432,7 +432,8 @@ extension YLView {
                     } else {
                         let pos = CGPoint(x: CGFloat(x - 1) * fontWidth + cPaddingLeft, y: cBaselineY)
                         let isDoubleColor = (attrLeft.fgColorIndex != attrRight.fgColorIndex ||
-                                             attrLeft.fgBold != attrRight.fgBold)
+                                             attrLeft.fgBold != attrRight.fgBold ||
+                                             (showHiddenText && attrLeft.isHidden != attrRight.isHidden))
                         let fgIdx = attrRight.fgColorIndex
                         let fgBold = attrRight.fgBold
                         let hiddenStroke = showHiddenText && attrRight.isHidden

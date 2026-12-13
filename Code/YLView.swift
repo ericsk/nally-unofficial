@@ -364,7 +364,8 @@ public final class YLView: NSView {
     }
 
     // MARK: - Configuration & Layout
-    public func configure() {
+    @discardableResult
+    public func configure() -> Bool {
         let config = YLLGlobalConfig.sharedInstance()
         let gColumn = Int(config.column)
         let gRow = Int(config.row)
@@ -391,10 +392,12 @@ public final class YLView: NSView {
         updateCursorLayer()
         updateSelectionLayer(force: true)
 
+        var didFullRedraw = false
         if let terminal = frontMostTerminal() {
             if recreated || terminal.hasAnyDirtyRow {
                 terminal.setAllDirty()
                 updateBackedImage()
+                didFullRedraw = true
             }
         } else if let mainLayer = self.layer {
             CATransaction.begin()
@@ -402,6 +405,7 @@ public final class YLView: NSView {
             mainLayer.backgroundColor = renderStyleCache.cgColor(index: 9, hilite: false)
             CATransaction.commit()
         }
+        return didFullRedraw
     }
 
     public override func layout() {
@@ -545,11 +549,19 @@ public final class YLView: NSView {
         let gColumn = Int(config.column)
 
         for r in 0..<gRow {
-            ds.withRowBuffer(Int32(r)) { currRow in
+            let row32 = Int32(r)
+            ds.withRowBuffer(row32) { currRow in
                 let cols = min(gColumn, currRow.count)
                 for c in 0..<cols {
-                    if currRow[c].attr.isHidden {
-                        ds.setDirty(true, atRow: Int32(r), column: Int32(c))
+                    let attr = currRow[c].attr
+                    if attr.isHidden {
+                        ds.setDirty(true, atRow: row32, column: Int32(c))
+                        let db = attr.doubleByte
+                        if db == 1 && c + 1 < cols {
+                            ds.setDirty(true, atRow: row32, column: Int32(c + 1))
+                        } else if db == 2 && c > 0 {
+                            ds.setDirty(true, atRow: row32, column: Int32(c - 1))
+                        }
                     }
                 }
             }

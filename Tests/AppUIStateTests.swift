@@ -605,4 +605,100 @@ struct AppUIStateTests {
         view.doCommand(by: #selector(NSResponder.deleteForward(_:)))
         #expect(conn.sentPayloads.last == [0x1B, 0x5B, 0x33, 0x7E])
     }
+
+    @Test("Reopened Window Honors Pending focusAddressBar When AddressBarTextField Attaches")
+    func testReopenedWindowHonorsPendingAddressBarFocus() async throws {
+        let appState = AppState.shared
+        defer { appState.focusAddressBar = false }
+
+        let controller = YLController(modelConfiguration: ModelConfiguration(isStoredInMemoryOnly: true))
+        controller.addressTextField = nil
+        appState.focusAddressBar = false
+
+        // Trigger focus request while no window/address field is mounted (closed main window)
+        controller.openLocation(nil)
+        #expect(appState.focusAddressBar == true)
+        #expect(controller.focusAddressField() == false)
+
+        // Simulate a newly reopened window mounting FocusableAddressTextField with production handler
+        let field = FocusableAddressTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 22))
+        AddressBarTextField.attachWindowFocusHandler(to: field, controller: controller)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let container = NSView(frame: window.contentRect(forFrameRect: window.frame))
+        window.contentView = container
+        container.addSubview(field)
+
+        // Allow the dispatched main-queue focus call to run
+        try await Task.sleep(for: .milliseconds(50))
+
+        #expect(appState.focusAddressBar == false)
+        let responder = window.firstResponder
+        #expect(responder === field || (responder as? NSText)?.delegate === field)
+    }
+
+    @Test("Font Panel Appearance Change Syncs MarkedTextView Font Size & Layout Resize Renders Once")
+    func testMarkedTextFontSyncAndConfigureRedrawFlag() {
+        let config = YLLGlobalConfig.sharedInstance()
+        let savedChineseFontName = config.chineseFontName
+        let savedChineseFontSize = config.chineseFontSize
+        let savedWidth = config.cellWidth
+        let savedHeight = config.cellHeight
+        let prevMessageCount = config.onMessageCountChange
+        let prevAppearance = config.onAppearanceChange
+        let prevLayout = config.onLayoutChange
+        let prevHidden = config.onHiddenTextChange
+        let prevDoubleByte = config.onDetectDoubleByteChange
+        let prevAntiIdle = config.onAntiIdleChange
+
+        let controller = YLController(modelConfiguration: ModelConfiguration(isStoredInMemoryOnly: true))
+        defer {
+            controller.stopTimers()
+            config.onMessageCountChange = prevMessageCount
+            config.onAppearanceChange = prevAppearance
+            config.onLayoutChange = prevLayout
+            config.onHiddenTextChange = prevHidden
+            config.onDetectDoubleByteChange = prevDoubleByte
+            config.onAntiIdleChange = prevAntiIdle
+            config.applyCellSize(width: savedWidth, height: savedHeight)
+            config.setFont(chinese: true, name: savedChineseFontName, size: savedChineseFontSize)
+        }
+
+        let view = YLView(frame: NSRect(x: 0, y: 0, width: 960, height: 576))
+        let marked = YLMarkedTextView(frame: .zero)
+        view._textField = marked
+        view.addSubview(marked)
+        controller._telnetView = view
+        controller.setupProgrammatically()
+
+        let conn = YLConnection()
+        let term = YLTerminal()
+        conn.terminal = term
+        term.delegate = view
+        let tabItem = NSTabViewItem(identifier: conn)
+        view.addTabViewItem(tabItem)
+        view.selectTabViewItem(tabItem)
+        view.updateBackedImage()
+
+        // 1. Font Panel / chineseFontSize update via onAppearanceChange syncs YLMarkedTextView
+        let targetFontSize: CGFloat = 28.0
+        config.setFont(chinese: true, name: savedChineseFontName, size: targetFontSize)
+        #expect(abs(marked.defaultFont.pointSize - targetFontSize) < 0.25)
+
+        // 2. configure() reports true when cell geometry changed (recreated backing stores) and false when unchanged
+        config.applyCellSize(width: 14.0, height: 28.0)
+        // Since controller._mainWindow is nil, onLayoutChange didn't configure yet: calling configure() now recreates & redraws
+        let didRedrawOnResize = view.configure()
+        #expect(didRedrawOnResize == true)
+        #expect(term.hasAnyDirtyRow == false)
+
+        // Second configure() with unchanged dimensions and clean terminal must NOT redraw again
+        let didRedrawWhenUnchanged = view.configure()
+        #expect(didRedrawWhenUnchanged == false)
+    }
 }

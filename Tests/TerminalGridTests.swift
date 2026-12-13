@@ -464,4 +464,62 @@ struct TerminalGridTests {
         #expect(attrG.underline == false)
         #expect(attrG.fgColor == 2)
     }
+
+    @Test("YLView refreshHiddenRegion Marks Both Halves of Half-Hidden Double-Color CJK Characters Dirty")
+    func testRefreshHiddenRegionDoubleColorHalfHiddenCJK() {
+        let view = YLView(frame: CGRect(x: 0, y: 0, width: 960, height: 576))
+        let conn = YLConnection()
+        let term = YLTerminal()
+        term.encoding = .YLBig5Encoding
+        conn.terminal = term
+        term.delegate = view
+
+        let tabItem = NSTabViewItem(identifier: conn)
+        view.addTabViewItem(tabItem)
+        view.selectTabViewItem(tabItem)
+
+        // Char 1 at cols 0..1: Big5 "中" (0xA4 0xA4) with hidden left half (fg=0, bg=0) and visible right half (fg=7, bg=0)
+        // Char 2 at cols 2..3: Big5 "中" (0xA4 0xA4) with visible left half (fg=7, bg=0) and hidden right half (fg=0, bg=0)
+        // Char 3 at col 4: visible ASCII 'A'
+        var bytes = Data()
+        bytes.append(contentsOf: "\u{1B}[0;30;40m".utf8)
+        bytes.append(0xA4)
+        bytes.append(contentsOf: "\u{1B}[0;37;40m".utf8)
+        bytes.append(0xA4)
+        bytes.append(0xA4)
+        bytes.append(contentsOf: "\u{1B}[0;30;40m".utf8)
+        bytes.append(0xA4)
+        bytes.append(contentsOf: "\u{1B}[0;37;40mA".utf8)
+        term.feedData(bytes, connection: conn)
+
+        // Initial render clears dirty flags on row 0
+        view.updateBackedImage()
+        #expect(term.isRowDirty(0) == false)
+
+        // Verify double-byte and hidden states are set up as expected
+        let row0 = term.cells(ofRow: 0)!
+        #expect(row0[0].attr.doubleByte == 1 && row0[0].attr.isHidden == true)
+        #expect(row0[1].attr.doubleByte == 2 && row0[1].attr.isHidden == false)
+        #expect(row0[2].attr.doubleByte == 1 && row0[2].attr.isHidden == false)
+        #expect(row0[3].attr.doubleByte == 2 && row0[3].attr.isHidden == true)
+        #expect(row0[4].attr.doubleByte == 0 && row0[4].attr.isHidden == false)
+
+        // refreshHiddenRegion() must mark both cells of each half-hidden CJK pair dirty so drawStringInternal redraws them
+        view.refreshHiddenRegion()
+        #expect(term.isDirty(atRow: 0, column: 0) == true)
+        #expect(term.isDirty(atRow: 0, column: 1) == true)
+        #expect(term.isDirty(atRow: 0, column: 2) == true)
+        #expect(term.isDirty(atRow: 0, column: 3) == true)
+        #expect(term.isDirty(atRow: 0, column: 4) == false)
+
+        // Toggling showHiddenText and redrawing must render cleanly without corrupting or leaving dirty state
+        let config = YLLGlobalConfig.sharedInstance()
+        let savedHidden = config.showHiddenText
+        defer { config.showHiddenText = savedHidden }
+        config.showHiddenText = true
+        view.refreshHiddenRegion()
+        view.updateBackedImage()
+        #expect(view._backedImageCG != nil)
+        #expect(term.isRowDirty(0) == false)
+    }
 }

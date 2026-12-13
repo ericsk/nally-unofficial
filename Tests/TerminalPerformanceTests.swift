@@ -133,6 +133,43 @@ struct TerminalPerformanceTests {
         #expect(term.isDirty(atRow: 10, column: 16) == false)
     }
 
+    @Test("Coalesced Scroll Dirty Tracking Preserves Exact Bounds Across Disjoint Regions")
+    func testCoalescedScrollDirtyBoundsPrecision() {
+        let term = YLTerminal()
+        let conn = YLConnection()
+        term.row = 24
+        term.column = 80
+        term.clearAll()
+
+        for r in 0..<24 {
+            term.clearDirty(forRow: Int32(r))
+        }
+
+        // Scroll region rows 2..5 (1-indexed: 3..6), then disjoint scroll region rows 18..21 (1-indexed: 19..22)
+        // in a single feedData pass. Rows outside both regions must stay completely clean.
+        let payload = "\u{1B}[3;6r\u{1B}[6;1H\n\n\n\u{1B}[19;22r\u{1B}[22;1H\n\n"
+        term.feedData(Data(payload.utf8), connection: conn)
+
+        #expect(term.isRowDirty(0) == false)
+        #expect(term.isRowDirty(1) == false)
+        for r in 2...5 {
+            #expect(term.isRowDirty(Int32(r)) == true)
+            #expect(term.isDirty(atRow: Int32(r), column: 0) == true)
+            #expect(term.isDirty(atRow: Int32(r), column: 79) == true)
+        }
+        for r in 6...17 {
+            #expect(term.isRowDirty(Int32(r)) == false)
+            #expect(term.isDirty(atRow: Int32(r), column: 0) == false)
+        }
+        for r in 18...21 {
+            #expect(term.isRowDirty(Int32(r)) == true)
+            #expect(term.isDirty(atRow: Int32(r), column: 0) == true)
+            #expect(term.isDirty(atRow: Int32(r), column: 79) == true)
+        }
+        #expect(term.isRowDirty(22) == false)
+        #expect(term.isRowDirty(23) == false)
+    }
+
     // MARK: - ContinuousClock Benchmarks
     @Test("Benchmark: ANSI/UTF-8 Parser Throughput (MB/s)")
     func benchmarkParserThroughput() {
@@ -157,7 +194,11 @@ struct TerminalPerformanceTests {
         let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
         let mbPerSec = (Double(totalBytes) / (1024.0 * 1024.0)) / max(seconds, 1e-9)
         print(String(format: "[BENCH] Parser ANSI+UTF8: %.2f MB/s (%.2f ms for %d bytes)", mbPerSec, seconds * 1000.0, totalBytes))
-        #expect(mbPerSec > 1.0)
+        #if DEBUG
+        #expect(mbPerSec > 0.5)
+        #else
+        #expect(mbPerSec > 2.0)
+        #endif
     }
 
     @Test("Benchmark: Zero-Copy Scrolling Throughput")
@@ -188,7 +229,11 @@ struct TerminalPerformanceTests {
         let linesPerSec = Double(totalLines) / max(seconds, 1e-9)
         print(String(format: "[BENCH] Scrolling: %.0f lines/s (%.2f ms for %d lines)", linesPerSec, seconds * 1000.0, totalLines))
         #expect(term.stringFromIndex((term.row - 1) * term.column, length: term.column) == nil)
+        #if DEBUG
         #expect(linesPerSec > 10_000)
+        #else
+        #expect(linesPerSec > 50_000)
+        #endif
     }
 
     @Test("Benchmark: Dirty-Row Rendering, Full-Screen Rendering & Zero-Dirty Early Return")
@@ -244,7 +289,12 @@ struct TerminalPerformanceTests {
 
         print(String(format: "[BENCH] Render 1 dirty row: %.3f ms | Full 24-row: %.3f ms | 0-dirty tick: %.2f us", singleRowMs, fullScreenMs, idleUs))
         #expect(view._backedImageCG != nil)
-        #expect(singleRowMs < 20.0)
+        #if DEBUG
+        #expect(singleRowMs < 25.0)
         #expect(idleUs < 500.0)
+        #else
+        #expect(singleRowMs < 10.0)
+        #expect(idleUs < 200.0)
+        #endif
     }
 }

@@ -114,4 +114,74 @@ struct SiteDataTests {
         #expect(decoded.account == "alice")
         #expect(decoded.password == "")
     }
+
+    @Test("Deleting a Site Suppresses Stale Credential Save & Serializes Keychain Mutations")
+    @MainActor
+    func testDeletedSiteDoesNotResurrectKeychainAndOperationsAreSerialized() async throws {
+        let schema = Schema(versionedSchema: YLSiteSchemaV1.self)
+        let config = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+        let controller = YLController(modelConfiguration: config)
+        let context = controller.modelContainer.mainContext
+
+        let service = "org.yllan.Nally.delete-site-test.\(UUID().uuidString)"
+        let account = "test-user"
+        defer {
+            YLKeychain.deletePassword(forService: service, account: account)
+        }
+
+        let site = YLSite(name: "Temp Site", address: service, account: account, password: "secret-password")
+        context.insert(site)
+        try context.save()
+
+        // Active site can commit save and persists password into Keychain
+        #expect(SiteDetailView.canCommitSave(for: site, isSuppressed: false) == true)
+        #expect(SiteDetailView.canCommitSave(for: site, isSuppressed: true) == false)
+        #expect(controller.saveSiteCredentials(for: site, oldAddress: "", oldAccount: "") == true)
+        await controller.waitForPendingKeychainOperations()
+        #expect(YLKeychain.password(forService: service, account: account) == "secret-password")
+
+        // Delete site from SwiftData and enqueue Keychain deletion
+        let savedAddress = site.address
+        let savedAccount = site.account
+        context.delete(site)
+        try context.save()
+        controller.deleteKeychainCredentials(address: savedAddress, account: savedAccount)
+
+        // Simulating SiteDetailView.onDisappear firing after deletion must NOT resurrect credentials
+        #expect(SiteDetailView.canCommitSave(for: site, isSuppressed: false) == false)
+        #expect(controller.saveSiteCredentials(for: site, oldAddress: savedAddress, oldAccount: savedAccount) == false)
+        await controller.waitForPendingKeychainOperations()
+        #expect(YLKeychain.password(forService: service, account: account) == nil)
+
+        // Rapid interleaved update -> update -> delete must execute strictly in FIFO order
+        controller.updateKeychainCredentials(
+            oldAddress: "",
+            oldAccount: "",
+            newAddress: service,
+            newAccount: account,
+            newPassword: "first-password"
+        )
+        controller.updateKeychainCredentials(
+            oldAddress: service,
+            oldAccount: account,
+            newAddress: service,
+            newAccount: account,
+            newPassword: "second-password"
+        )
+        controller.deleteKeychainCredentials(address: service, account: account)
+        await controller.waitForPendingKeychainOperations()
+        #expect(YLKeychain.password(forService: service, account: account) == nil)
+
+        // Delete -> update must end with the newly written password
+        controller.deleteKeychainCredentials(address: service, account: account)
+        controller.updateKeychainCredentials(
+            oldAddress: "",
+            oldAccount: "",
+            newAddress: service,
+            newAccount: account,
+            newPassword: "final-password"
+        )
+        await controller.waitForPendingKeychainOperations()
+        #expect(YLKeychain.password(forService: service, account: account) == "final-password")
+    }
 }

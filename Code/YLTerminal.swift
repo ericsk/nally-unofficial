@@ -53,6 +53,11 @@ public final class YLTerminal: NSObject {
     private var dirty: ContiguousArray<Bool> = []
     private var dirtyRows: ContiguousArray<Bool> = []
 
+    // Coalesced scroll-region dirty bounds during a single feedSpan pass
+    private var isFeedingSpan: Bool = false
+    private var pendingScrollDirtyTop: Int = Int.max
+    private var pendingScrollDirtyBottom: Int = -1
+
     // Incremental blink & URL tracking for O(1) idle checks
     private var rowBlinkCount: ContiguousArray<Int> = []
     private var rowBlinkDirty: ContiguousArray<Bool> = []
@@ -220,6 +225,8 @@ public final class YLTerminal: NSObject {
         self.anyBlinkDirty = false
         self.rowHasURL = ContiguousArray(repeating: false, count: rCount)
         self.anyURL = false
+        self.pendingScrollDirtyTop = Int.max
+        self.pendingScrollDirtyBottom = -1
         self._scrollBeginRow = 0
         self._scrollEndRow = Int32(rCount - 1)
     }
@@ -296,32 +303,91 @@ public final class YLTerminal: NSObject {
     }
 
     // MARK: - Shared O(1) Zero-Copy Scroll Helpers
+    private func markRowsDirty(from top: Int, to bottom: Int) {
+        let clampedTop = max(0, top)
+        let clampedBottom = min(Int(row) - 1, bottom)
+        guard clampedTop <= clampedBottom else { return }
+        let rowCount = clampedBottom - clampedTop + 1
+        let cols = Int(column)
+        if cols > 0 {
+            let startCell = clampedTop * cols
+            let cellCount = rowCount * cols
+            dirty.withUnsafeMutableBufferPointer { buf in
+                guard let ptr = buf.baseAddress, startCell + cellCount <= buf.count else { return }
+                memset(ptr.advanced(by: startCell), 1, cellCount * MemoryLayout<Bool>.stride)
+            }
+        }
+        dirtyRows.withUnsafeMutableBufferPointer { buf in
+            guard let ptr = buf.baseAddress, clampedTop + rowCount <= buf.count else { return }
+            memset(ptr.advanced(by: clampedTop), 1, rowCount * MemoryLayout<Bool>.stride)
+        }
+    }
+
+    @inline(__always)
+    private func recordScrollDirtyRegion(from top: Int, to bottom: Int) {
+        guard top <= bottom else { return }
+        if !isFeedingSpan {
+            markRowsDirty(from: top, to: bottom)
+            return
+        }
+        if pendingScrollDirtyBottom < 0 {
+            pendingScrollDirtyTop = top
+            pendingScrollDirtyBottom = bottom
+        } else if top <= pendingScrollDirtyBottom + 1 && bottom >= pendingScrollDirtyTop - 1 {
+            if top < pendingScrollDirtyTop { pendingScrollDirtyTop = top }
+            if bottom > pendingScrollDirtyBottom { pendingScrollDirtyBottom = bottom }
+        } else {
+            markRowsDirty(from: pendingScrollDirtyTop, to: pendingScrollDirtyBottom)
+            pendingScrollDirtyTop = top
+            pendingScrollDirtyBottom = bottom
+        }
+    }
+
+    @inline(__always)
+    private func flushPendingScrollDirtyRegion() {
+        guard pendingScrollDirtyBottom >= 0 else { return }
+        let top = pendingScrollDirtyTop
+        let bottom = pendingScrollDirtyBottom
+        pendingScrollDirtyTop = Int.max
+        pendingScrollDirtyBottom = -1
+        markRowsDirty(from: top, to: bottom)
+    }
+
     private func scrollUp(from top: Int, to bottom: Int, markRegionDirty: Bool = true) {
         guard top >= 0 && bottom < Int(row) && top <= bottom else { return }
         if top < bottom {
             let recycledSlot = rowMap[top]
             let removedBlink = rowBlinkCount[top]
             let removedURL = rowHasURL[top]
-            for r in top..<bottom {
-                rowMap[r] = rowMap[r + 1]
-                rowBlinkCount[r] = rowBlinkCount[r + 1]
-                rowBlinkDirty[r] = rowBlinkDirty[r + 1]
-                rowHasURL[r] = rowHasURL[r + 1]
+            let shiftCount = bottom - top
+            rowMap.withUnsafeMutableBufferPointer { buf in
+                guard let ptr = buf.baseAddress else { return }
+                memmove(ptr.advanced(by: top), ptr.advanced(by: top + 1), shiftCount * MemoryLayout<Int>.stride)
+                ptr[bottom] = recycledSlot
             }
-            rowMap[bottom] = recycledSlot
-            rowBlinkCount[bottom] = 0
-            rowBlinkDirty[bottom] = false
-            rowHasURL[bottom] = false
+            rowBlinkCount.withUnsafeMutableBufferPointer { buf in
+                guard let ptr = buf.baseAddress else { return }
+                memmove(ptr.advanced(by: top), ptr.advanced(by: top + 1), shiftCount * MemoryLayout<Int>.stride)
+                ptr[bottom] = 0
+            }
+            rowBlinkDirty.withUnsafeMutableBufferPointer { buf in
+                guard let ptr = buf.baseAddress else { return }
+                memmove(ptr.advanced(by: top), ptr.advanced(by: top + 1), shiftCount * MemoryLayout<Bool>.stride)
+                ptr[bottom] = false
+            }
+            rowHasURL.withUnsafeMutableBufferPointer { buf in
+                guard let ptr = buf.baseAddress else { return }
+                memmove(ptr.advanced(by: top), ptr.advanced(by: top + 1), shiftCount * MemoryLayout<Bool>.stride)
+                ptr[bottom] = false
+            }
             totalBlinkCount -= removedBlink
             if removedURL {
                 recomputeAnyURL()
             }
         }
-        clearRow(Int32(bottom))
+        clearRowInternal(Int32(bottom), fromStart: 0, toEnd: column - 1, markDirty: false)
         if markRegionDirty {
-            for j in top...bottom {
-                setDirtyForRow(Int32(j))
-            }
+            recordScrollDirtyRegion(from: top, to: bottom)
         }
     }
 
@@ -331,26 +397,35 @@ public final class YLTerminal: NSObject {
             let recycledSlot = rowMap[bottom]
             let removedBlink = rowBlinkCount[bottom]
             let removedURL = rowHasURL[bottom]
-            for r in stride(from: bottom, to: top, by: -1) {
-                rowMap[r] = rowMap[r - 1]
-                rowBlinkCount[r] = rowBlinkCount[r - 1]
-                rowBlinkDirty[r] = rowBlinkDirty[r - 1]
-                rowHasURL[r] = rowHasURL[r - 1]
+            let shiftCount = bottom - top
+            rowMap.withUnsafeMutableBufferPointer { buf in
+                guard let ptr = buf.baseAddress else { return }
+                memmove(ptr.advanced(by: top + 1), ptr.advanced(by: top), shiftCount * MemoryLayout<Int>.stride)
+                ptr[top] = recycledSlot
             }
-            rowMap[top] = recycledSlot
-            rowBlinkCount[top] = 0
-            rowBlinkDirty[top] = false
-            rowHasURL[top] = false
+            rowBlinkCount.withUnsafeMutableBufferPointer { buf in
+                guard let ptr = buf.baseAddress else { return }
+                memmove(ptr.advanced(by: top + 1), ptr.advanced(by: top), shiftCount * MemoryLayout<Int>.stride)
+                ptr[top] = 0
+            }
+            rowBlinkDirty.withUnsafeMutableBufferPointer { buf in
+                guard let ptr = buf.baseAddress else { return }
+                memmove(ptr.advanced(by: top + 1), ptr.advanced(by: top), shiftCount * MemoryLayout<Bool>.stride)
+                ptr[top] = false
+            }
+            rowHasURL.withUnsafeMutableBufferPointer { buf in
+                guard let ptr = buf.baseAddress else { return }
+                memmove(ptr.advanced(by: top + 1), ptr.advanced(by: top), shiftCount * MemoryLayout<Bool>.stride)
+                ptr[top] = false
+            }
             totalBlinkCount -= removedBlink
             if removedURL {
                 recomputeAnyURL()
             }
         }
-        clearRow(Int32(top))
+        clearRowInternal(Int32(top), fromStart: 0, toEnd: column - 1, markDirty: false)
         if markRegionDirty {
-            for j in top...bottom {
-                setDirtyForRow(Int32(j))
-            }
+            recordScrollDirtyRegion(from: top, to: bottom)
         }
     }
 
@@ -502,8 +577,11 @@ public final class YLTerminal: NSObject {
             rowMap[i] = i
         }
         for i in 0..<Int(row) {
-            clearRow(Int32(i))
+            clearRowInternal(Int32(i), fromStart: 0, toEnd: column - 1, markDirty: false)
         }
+        setAllDirty()
+        pendingScrollDirtyTop = Int.max
+        pendingScrollDirtyBottom = -1
         hasCSParam = false
         csArg.removeAll(keepingCapacity: true)
         utf8Scalar = 0
@@ -518,11 +596,15 @@ public final class YLTerminal: NSObject {
 
     @objc(clearRow:)
     public func clearRow(_ r: Int32) {
-        clearRow(r, fromStart: 0, toEnd: column - 1)
+        clearRowInternal(r, fromStart: 0, toEnd: column - 1, markDirty: true)
     }
 
     @objc(clearRow:fromStart:toEnd:)
     public func clearRow(_ r: Int32, fromStart s: Int32, toEnd e: Int32) {
+        clearRowInternal(r, fromStart: s, toEnd: e, markDirty: true)
+    }
+
+    private func clearRowInternal(_ r: Int32, fromStart s: Int32, toEnd e: Int32, markDirty: Bool) {
         guard r >= 0 && r < row && s >= 0 && e < column && s <= e else { return }
         var emptyAttr = attribute(v: gEmptyAttr)
         emptyAttr.bgColor = _bgColor & 0xF
@@ -531,8 +613,12 @@ public final class YLTerminal: NSObject {
 
         let rIdx = Int(r)
         let base = rowBase(rIdx)
-        for i in Int(s)...Int(e) {
-            cellsBuffer[base + i] = emptyCell
+        let startCol = Int(s)
+        let count = Int(e - s) + 1
+        cellsBuffer.withUnsafeMutableBufferPointer { buf in
+            guard let ptr = buf.baseAddress, base + startCol + count <= buf.count else { return }
+            UnsafeMutableBufferPointer(start: ptr.advanced(by: base + startCol), count: count)
+                .update(repeating: emptyCell)
         }
 
         if s == 0 && e == column - 1 {
@@ -547,15 +633,14 @@ public final class YLTerminal: NSObject {
             markRowBlinkDirty(rIdx)
         }
 
-        let startIdx = Int(r * column + s)
-        let endIdx = Int(r * column + e)
-        dirty.withUnsafeMutableBufferPointer { buf in
-            guard let ptr = buf.baseAddress else { return }
-            for i in startIdx...endIdx {
-                ptr[i] = true
+        if markDirty {
+            let startIdx = rIdx * Int(column) + startCol
+            dirty.withUnsafeMutableBufferPointer { buf in
+                guard let ptr = buf.baseAddress, startIdx + count <= buf.count else { return }
+                memset(ptr.advanced(by: startIdx), 1, count * MemoryLayout<Bool>.stride)
             }
+            dirtyRows[rIdx] = true
         }
-        dirtyRows[rIdx] = true
     }
 
     // MARK: - Dirty
@@ -567,27 +652,31 @@ public final class YLTerminal: NSObject {
     }
 
     @objc public func setAllDirty() {
-        let end = Int(column * row)
-        dirty.withUnsafeMutableBufferPointer { buf in
-            guard let ptr = buf.baseAddress else { return }
-            for i in 0..<end {
-                ptr[i] = true
+        let totalCells = Int(column * row)
+        if totalCells > 0 {
+            dirty.withUnsafeMutableBufferPointer { buf in
+                guard let ptr = buf.baseAddress else { return }
+                memset(ptr, 1, min(totalCells, buf.count) * MemoryLayout<Bool>.stride)
             }
         }
-        for r in 0..<Int(row) {
-            dirtyRows[r] = true
+        let rCount = Int(row)
+        if rCount > 0 {
+            dirtyRows.withUnsafeMutableBufferPointer { buf in
+                guard let ptr = buf.baseAddress else { return }
+                memset(ptr, 1, min(rCount, buf.count) * MemoryLayout<Bool>.stride)
+            }
         }
     }
 
     @objc(setDirtyForRow:)
     public func setDirtyForRow(_ r: Int32) {
         guard r >= 0 && r < row else { return }
-        let start = Int(r * column)
-        let end = Int((r + 1) * column)
-        dirty.withUnsafeMutableBufferPointer { buf in
-            guard let ptr = buf.baseAddress else { return }
-            for i in start..<end {
-                ptr[i] = true
+        let cols = Int(column)
+        let start = Int(r) * cols
+        if cols > 0 {
+            dirty.withUnsafeMutableBufferPointer { buf in
+                guard let ptr = buf.baseAddress, start + cols <= buf.count else { return }
+                memset(ptr.advanced(by: start), 1, cols * MemoryLayout<Bool>.stride)
             }
         }
         dirtyRows[Int(r)] = true
@@ -596,12 +685,12 @@ public final class YLTerminal: NSObject {
     @objc(clearDirtyForRow:)
     public func clearDirty(forRow r: Int32) {
         guard r >= 0 && r < row else { return }
-        let start = Int(r * column)
-        let end = Int((r + 1) * column)
-        dirty.withUnsafeMutableBufferPointer { buf in
-            guard let ptr = buf.baseAddress else { return }
-            for i in start..<end {
-                ptr[i] = false
+        let cols = Int(column)
+        let start = Int(r) * cols
+        if cols > 0 {
+            dirty.withUnsafeMutableBufferPointer { buf in
+                guard let ptr = buf.baseAddress, start + cols <= buf.count else { return }
+                memset(ptr.advanced(by: start), 0, cols * MemoryLayout<Bool>.stride)
             }
         }
         dirtyRows[Int(r)] = false
@@ -1145,6 +1234,12 @@ extension YLTerminal {
         let initialCursorX = _cursorX
         let initialCursorY = _cursorY
 
+        isFeedingSpan = true
+        defer {
+            isFeedingSpan = false
+            flushPendingScrollDirtyRegion()
+        }
+
         var i = 0
         while i < len {
             let c = bytes[i]
@@ -1259,16 +1354,22 @@ extension YLTerminal {
                         let decalnCell = cell(byte: 69, unicodeScalar: 0, attr: attribute(v: gEmptyAttr))
                         let rCount = Int(row)
                         let cCount = Int(column)
-                        for y in 0..<rCount {
-                            let base = rowBase(y)
-                            for col in 0..<cCount {
-                                cellsBuffer[base + col] = decalnCell
+                        cellsBuffer.withUnsafeMutableBufferPointer { buf in
+                            guard let ptr = buf.baseAddress else { return }
+                            for y in 0..<rCount {
+                                let base = rowBase(y)
+                                if base + cCount <= buf.count {
+                                    UnsafeMutableBufferPointer(start: ptr.advanced(by: base), count: cCount)
+                                        .update(repeating: decalnCell)
+                                }
+                                rowBlinkCount[y] = 0
+                                rowBlinkDirty[y] = false
+                                rowHasURL[y] = false
                             }
-                            rowBlinkCount[y] = 0
-                            rowBlinkDirty[y] = false
-                            rowHasURL[y] = false
-                            setDirtyForRow(Int32(y))
                         }
+                        setAllDirty()
+                        pendingScrollDirtyTop = Int.max
+                        pendingScrollDirtyBottom = -1
                         totalBlinkCount = 0
                         anyBlinkDirty = false
                         anyURL = false
@@ -1435,9 +1536,7 @@ extension YLTerminal {
                             for _ in 0..<p {
                                 scrollDown(from: Int(_cursorY), to: Int(_scrollEndRow), markRegionDirty: false)
                             }
-                            for j in _cursorY..._scrollEndRow {
-                                setDirtyForRow(j)
-                            }
+                            recordScrollDirtyRegion(from: Int(_cursorY), to: Int(_scrollEndRow))
                         }
                     } else if c == CSI_DL {
                         if _cursorY >= _scrollBeginRow && _cursorY <= _scrollEndRow {
@@ -1446,9 +1545,7 @@ extension YLTerminal {
                             for _ in 0..<p {
                                 scrollUp(from: Int(_cursorY), to: Int(_scrollEndRow), markRegionDirty: false)
                             }
-                            for j in _cursorY..._scrollEndRow {
-                                setDirtyForRow(j)
-                            }
+                            recordScrollDirtyRegion(from: Int(_cursorY), to: Int(_scrollEndRow))
                         }
                     } else if c == CSI_DCH {
                         if _cursorX < column {
@@ -1715,6 +1812,10 @@ extension YLTerminal {
             }
             i += 1
         }
+
+        // Apply any coalesced scroll dirty bounds once before double-byte/URL passes
+        isFeedingSpan = false
+        flushPendingScrollDirtyRegion()
 
         var carryURLCheck = false
         var anyDirty = false

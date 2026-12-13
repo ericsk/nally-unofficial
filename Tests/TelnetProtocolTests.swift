@@ -1,6 +1,7 @@
 import Testing
 import Foundation
 import AppKit
+import os
 @testable import Nally
 
 @Suite("Telnet Protocol, Option Negotiation & Connection Lifecycle Tests", .serialized)
@@ -222,30 +223,30 @@ struct TelnetProtocolTests {
     @Test("YLConnection Deduplicates State Notifications and Preserves Sleep Icon on Anti-Idle Pulse")
     func testConnectionStateDeduplicationAndAntiIdleSleepIcon() {
         let conn = RecordingTelnet()
-        var notificationCount = 0
+        let notificationCount = OSAllocatedUnfairLock(initialState: 0)
         let token = NotificationCenter.default.addObserver(
             forName: YLConnection.stateDidChangeNotification,
             object: conn,
             queue: nil
         ) { _ in
-            notificationCount += 1
+            notificationCount.withLock { $0 += 1 }
         }
         defer { NotificationCenter.default.removeObserver(token) }
 
         // Transition false -> true posts exactly once
         conn.connected = true
-        #expect(notificationCount == 1)
+        #expect(notificationCount.withLock { $0 } == 1)
         #expect(conn.icon?.name() == "connect")
 
         // Redundant true -> true posts zero notifications
         conn.connected = true
-        #expect(notificationCount == 1)
+        #expect(notificationCount.withLock { $0 } == 1)
 
         // Setting sleep.pdf posts once; setting sleep.pdf again posts zero
         conn.icon = NSImage(named: "sleep.pdf")
-        #expect(notificationCount == 2)
+        #expect(notificationCount.withLock { $0 } == 2)
         conn.icon = NSImage(named: "sleep.pdf")
-        #expect(notificationCount == 2)
+        #expect(notificationCount.withLock { $0 } == 2)
 
         // Anti-idle pulse updates lastTouchDateValue but MUST preserve sleep.pdf
         conn.sendAntiIdlePulse()
@@ -256,15 +257,15 @@ struct TelnetProtocolTests {
         // Normal user sendData restores connect.pdf from sleep.pdf
         conn.sendData(Data([0x20]))
         #expect(conn.icon?.name() == "connect")
-        #expect(notificationCount == 3)
+        #expect(notificationCount.withLock { $0 } == 3)
 
         // Transition true -> false posts exactly once
         conn.connected = false
-        #expect(notificationCount == 4)
+        #expect(notificationCount.withLock { $0 } == 4)
         #expect(conn.icon?.name() == "offline")
 
         // Redundant false -> false posts zero notifications
         conn.connected = false
-        #expect(notificationCount == 4)
+        #expect(notificationCount.withLock { $0 } == 4)
     }
 }

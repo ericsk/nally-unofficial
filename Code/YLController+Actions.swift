@@ -152,16 +152,22 @@ extension YLController {
     public func requestAddressFieldFocus() {
         AppState.shared.focusAddressBar = true
         DispatchQueue.main.async { [weak self] in
-            if self?.focusAddressField() == true {
-                AppState.shared.focusAddressBar = false
-            }
+            self?.focusAddressFieldIfPending()
         }
+    }
+
+    @discardableResult
+    public func focusAddressFieldIfPending() -> Bool {
+        guard AppState.shared.focusAddressBar else { return false }
+        guard focusAddressField() else { return false }
+        AppState.shared.focusAddressBar = false
+        return true
     }
 
     @discardableResult
     public func focusAddressField() -> Bool {
         guard let field = addressTextField,
-              let window = field.window ?? _mainWindow else {
+              let window = field.window else {
             return false
         }
         guard window.makeFirstResponder(field) else { return false }

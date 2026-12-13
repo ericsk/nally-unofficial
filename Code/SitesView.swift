@@ -14,6 +14,7 @@ struct SitesView: View {
     @State private var searchText: String = ""
     @State private var columnVisibility = NavigationSplitViewVisibility.all
     @State private var saveErrorMessage: String?
+    @State private var deletedSiteIDs: Set<UUID> = []
 
     var onConnect: (YLSite) -> Void
 
@@ -97,8 +98,7 @@ struct SitesView: View {
                                     Divider()
 
                                     Button(role: .destructive) {
-                                        selectedSite = site
-                                        deleteSelectedSite()
+                                        deleteSite(site)
                                     } label: {
                                         Label("Delete", systemImage: "trash")
                                     }
@@ -163,14 +163,16 @@ struct SitesView: View {
                 .navigationTitle("Bookmarks")
             } detail: {
                 if let site = selectedSite {
+                    let siteID = site.id
                     SiteDetailView(
                         site: site,
+                        isSaveSuppressed: { deletedSiteIDs.contains(siteID) },
                         onConnect: onConnect,
                         onSave: { savedSite, oldAddress, oldAccount in
                             saveSiteChanges(savedSite, oldAddress: oldAddress, oldAccount: oldAccount)
                         }
                     )
-                    .id(site.id)
+                    .id(siteID)
                 } else {
                     ContentUnavailableView(
                         "No Site Selected",
@@ -233,10 +235,18 @@ struct SitesView: View {
 
     private func deleteSelectedSite() {
         guard let site = selectedSite else { return }
+        deleteSite(site)
+    }
+
+    private func deleteSite(_ site: YLSite) {
+        let siteID = site.id
         let address = site.address
         let account = site.account
+        deletedSiteIDs.insert(siteID)
+        if selectedSite?.id == siteID {
+            selectedSite = nil
+        }
         modelContext.delete(site)
-        selectedSite = nil
         persistModelContext()
         controller.deleteKeychainCredentials(address: address, account: account)
         controller.refreshSitesList()
@@ -262,14 +272,13 @@ struct SitesView: View {
     }
 
     private func saveSiteChanges(_ targetSite: YLSite, oldAddress: String, oldAccount: String) {
+        guard !targetSite.isDeleted,
+              targetSite.modelContext != nil,
+              !deletedSiteIDs.contains(targetSite.id) else {
+            return
+        }
         persistModelContext()
-        controller.updateKeychainCredentials(
-            oldAddress: oldAddress,
-            oldAccount: oldAccount,
-            newAddress: targetSite.address,
-            newAccount: targetSite.account,
-            newPassword: targetSite.password
-        )
+        controller.saveSiteCredentials(for: targetSite, oldAddress: oldAddress, oldAccount: oldAccount)
         controller.refreshSitesList()
     }
 }
@@ -290,6 +299,7 @@ struct ProtocolBadge: View {
 
 struct SiteDetailView: View {
     @Bindable var site: YLSite
+    var isSaveSuppressed: () -> Bool
     var onConnect: (YLSite) -> Void
     var onSave: (YLSite, String, String) -> Void
 
@@ -298,17 +308,24 @@ struct SiteDetailView: View {
 
     init(
         site: YLSite,
+        isSaveSuppressed: @escaping () -> Bool = { false },
         onConnect: @escaping (YLSite) -> Void,
         onSave: @escaping (YLSite, String, String) -> Void
     ) {
         self.site = site
+        self.isSaveSuppressed = isSaveSuppressed
         self.onConnect = onConnect
         self.onSave = onSave
         self._savedAddress = State(initialValue: site.address)
         self._savedAccount = State(initialValue: site.account)
     }
 
+    static func canCommitSave(for site: YLSite, isSuppressed: Bool) -> Bool {
+        !isSuppressed && !site.isDeleted && site.modelContext != nil
+    }
+
     private func commitSave() {
+        guard Self.canCommitSave(for: site, isSuppressed: isSaveSuppressed()) else { return }
         let oldAddr = savedAddress
         let oldAcct = savedAccount
         savedAddress = site.address

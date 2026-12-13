@@ -491,8 +491,19 @@ private struct TabPillBackgroundModifier: ViewModifier {
     }
 }
 
+final class FocusableAddressTextField: NSTextField {
+    var onMoveToWindow: ((NSWindow) -> Void)?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard let window else { return }
+        onMoveToWindow?(window)
+    }
+}
+
 struct AddressBarTextField: NSViewRepresentable {
     @Binding var text: String
+    var shouldFocus: Bool = false
     var controller: YLController
     var onSubmit: () -> Void
     var onEscape: () -> Void
@@ -502,13 +513,14 @@ struct AddressBarTextField: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> NSTextField {
-        let field = NSTextField(string: text)
+        let field = FocusableAddressTextField(string: text)
         field.placeholderString = NSLocalizedString("Go to this address", comment: "Address bar placeholder")
         field.bezelStyle = .roundedBezel
         field.usesSingleLineMode = true
         field.lineBreakMode = .byTruncatingTail
         field.delegate = context.coordinator
         field.setAccessibilityLabel(NSLocalizedString("Address bar", comment: "Accessibility label"))
+        Self.attachWindowFocusHandler(to: field, controller: controller)
         controller.addressTextField = field
         return field
     }
@@ -518,9 +530,28 @@ struct AddressBarTextField: NSViewRepresentable {
         if controller.addressTextField !== nsView {
             controller.addressTextField = nsView
         }
+        if let focusable = nsView as? FocusableAddressTextField {
+            Self.attachWindowFocusHandler(to: focusable, controller: controller)
+        }
         let isComposing = (nsView.currentEditor() as? NSTextView)?.hasMarkedText() ?? false
         if nsView.stringValue != text, !isComposing {
             nsView.stringValue = text
+        }
+        if shouldFocus, nsView.window != nil {
+            DispatchQueue.main.async { [weak controller] in
+                controller?.focusAddressFieldIfPending()
+            }
+        }
+    }
+
+    static func attachWindowFocusHandler(to field: FocusableAddressTextField, controller: YLController) {
+        field.onMoveToWindow = { [weak controller, weak field] _ in
+            guard let controller, let field else { return }
+            controller.addressTextField = field
+            guard AppState.shared.focusAddressBar else { return }
+            DispatchQueue.main.async { [weak controller] in
+                controller?.focusAddressFieldIfPending()
+            }
         }
     }
 
@@ -592,6 +623,7 @@ struct MainSwiftUIWindowView: View {
             ToolbarItem(id: "address") {
                 AddressBarTextField(
                     text: Bindable(appState).addressText,
+                    shouldFocus: appState.focusAddressBar,
                     controller: appState.controller,
                     onSubmit: {
                         let finalAddress = appState.controller.connect(toAddressString: appState.addressText)

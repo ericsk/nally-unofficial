@@ -42,6 +42,9 @@ public class YLController: NSObject, NSWindowDelegate {
     @ObservationIgnored private var antiIdleTimer: Timer?
     @ObservationIgnored private var credentialHydrationTask: Task<Void, Never>?
 
+    // Serial queue ensuring Keychain reads, writes, and deletes execute strictly in FIFO order
+    private static let keychainQueue = DispatchQueue(label: "org.yllan.Nally.keychain", qos: .userInitiated)
+
     // MARK: - Initializer & Lifecycle
 
     public init(modelConfiguration: ModelConfiguration? = nil) {
@@ -184,6 +187,11 @@ public class YLController: NSObject, NSWindowDelegate {
         setupAfterSwiftUI()
         updateBlinkTimerState()
         updateAntiIdleTimerState()
+        if AppState.shared.focusAddressBar {
+            DispatchQueue.main.async { [weak self] in
+                self?.focusAddressFieldIfPending()
+            }
+        }
     }
 
     @objc public func setupAfterSwiftUI() {
@@ -381,19 +389,22 @@ public class YLController: NSObject, NSWindowDelegate {
     // MARK: - Appearance & Layout Refresh Helpers
 
     private func refreshTerminalState() {
+        let config = YLLGlobalConfig.sharedInstance()
+        _telnetView?._textField?.updateFontSize(config.chineseFontSize)
         _telnetView?.selectedTabViewItem?.terminal?.setAllDirty()
         _telnetView?.updateBackedImage()
         _telnetView?.needsDisplay = true
     }
 
     private func updateWindowAndTerminalLayout() {
-        if let window = _mainWindow {
-            applyWindowFrame(for: window)
-            _telnetView?.configure()
-            _telnetView?.selectedTabViewItem?.terminal?.setAllDirty()
+        guard let window = _mainWindow else { return }
+        applyWindowFrame(for: window)
+        let didRedraw = _telnetView?.configure() ?? false
+        if !didRedraw, let terminal = _telnetView?.selectedTabViewItem?.terminal {
+            terminal.setAllDirty()
             _telnetView?.updateBackedImage()
-            _telnetView?.needsDisplay = true
         }
+        _telnetView?.needsDisplay = true
     }
 
     // MARK: - Serialization (SwiftData & Keychain)
@@ -430,19 +441,22 @@ public class YLController: NSObject, NSWindowDelegate {
 
         credentialHydrationTask?.cancel()
         credentialHydrationTask = Task { @MainActor [weak self] in
-            let results: [KeychainLookupResult] = await Task.detached(priority: .userInitiated) {
-                requests.map { req in
-                    if !req.account.isEmpty {
-                        let pw = YLKeychain.password(forService: req.address, account: req.account)
-                        return KeychainLookupResult(id: req.id, account: nil, password: pw)
-                    } else if let accounts = YLKeychain.accounts(forService: req.address),
-                              let acct = accounts.last?["acct"] as? String,
-                              let pw = YLKeychain.password(forService: req.address, account: acct) {
-                        return KeychainLookupResult(id: req.id, account: acct, password: pw)
+            let results: [KeychainLookupResult] = await withCheckedContinuation { continuation in
+                Self.keychainQueue.async {
+                    let loaded = requests.map { req -> KeychainLookupResult in
+                        if !req.account.isEmpty {
+                            let pw = YLKeychain.password(forService: req.address, account: req.account)
+                            return KeychainLookupResult(id: req.id, account: nil, password: pw)
+                        } else if let accounts = YLKeychain.accounts(forService: req.address),
+                                  let acct = accounts.last?["acct"] as? String,
+                                  let pw = YLKeychain.password(forService: req.address, account: acct) {
+                            return KeychainLookupResult(id: req.id, account: acct, password: pw)
+                        }
+                        return KeychainLookupResult(id: req.id, account: nil, password: nil)
                     }
-                    return KeychainLookupResult(id: req.id, account: nil, password: nil)
+                    continuation.resume(returning: loaded)
                 }
-            }.value
+            }
 
             guard let self, !Task.isCancelled else { return }
             let sitesByID = Dictionary(uniqueKeysWithValues: self.sitesList.map { ($0.id, $0) })
@@ -474,6 +488,24 @@ public class YLController: NSObject, NSWindowDelegate {
     }
 
     @MainActor
+    @discardableResult
+    public func saveSiteCredentials(
+        for site: YLSite,
+        oldAddress: String,
+        oldAccount: String
+    ) -> Bool {
+        guard !site.isDeleted, site.modelContext != nil else { return false }
+        updateKeychainCredentials(
+            oldAddress: oldAddress,
+            oldAccount: oldAccount,
+            newAddress: site.address,
+            newAccount: site.account,
+            newPassword: site.password
+        )
+        return true
+    }
+
+    @MainActor
     public func updateKeychainCredentials(
         oldAddress: String,
         oldAccount: String,
@@ -486,7 +518,7 @@ public class YLController: NSObject, NSWindowDelegate {
         let trimmedNewAddr = newAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedNewAcct = newAccount.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        Task.detached(priority: .userInitiated) {
+        Self.keychainQueue.async {
             let credentialsMoved = trimmedOldAddr != trimmedNewAddr || trimmedOldAcct != trimmedNewAcct
             if !trimmedOldAddr.isEmpty && !trimmedOldAcct.isEmpty && (credentialsMoved || newPassword.isEmpty) {
                 YLKeychain.deletePassword(forService: trimmedOldAddr, account: trimmedOldAcct)
@@ -510,8 +542,16 @@ public class YLController: NSObject, NSWindowDelegate {
         let trimmedAddr = address.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedAcct = account.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedAddr.isEmpty && !trimmedAcct.isEmpty else { return }
-        Task.detached(priority: .userInitiated) {
+        Self.keychainQueue.async {
             YLKeychain.deletePassword(forService: trimmedAddr, account: trimmedAcct)
+        }
+    }
+
+    internal func waitForPendingKeychainOperations() async {
+        await withCheckedContinuation { continuation in
+            Self.keychainQueue.async {
+                continuation.resume()
+            }
         }
     }
 
