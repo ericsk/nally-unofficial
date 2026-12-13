@@ -19,8 +19,11 @@ jobs:
           xcodebuild -version
           swift --version
 
-      - name: Build & execute unit tests
+      - name: Build & execute unit tests (Debug)
         run: make test
 
-      - name: Package release artifact check
+      - name: Build Release app
+        run: make all
+
+      - name: Verify signature & package Release artifact
         run: python3 Scripts/package.py build/Release/Nally.app --output-dir build/dist

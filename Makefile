@@ -4,6 +4,7 @@ XCODEBUILD   ?= xcodebuild
 SCHEME       ?= Nally
 TEST_SCHEME  ?= TextSuiteTests
 CONFIG       ?= Release
+TEST_CONFIG  ?= Debug
 SYMROOT      ?= $(CURDIR)/build
 DERIVED_DATA ?= $(CURDIR)/build/DerivedData
 
@@ -21,8 +22,8 @@ clean:
 	@echo "Clean completed."
 
 test:
-	@echo "Running Nally test suites..."
-	$(XCODEBUILD) test -scheme $(TEST_SCHEME) -configuration $(CONFIG) SYMROOT="$(SYMROOT)" -derivedDataPath "$(DERIVED_DATA)"
+	@echo "Running Nally unit test suites ($(TEST_CONFIG))..."
+	$(XCODEBUILD) test -scheme $(TEST_SCHEME) -configuration $(TEST_CONFIG) SYMROOT="$(SYMROOT)" -derivedDataPath "$(DERIVED_DATA)"
 
 install: all
 	@echo "Installing Nally.app to /Applications..."
@@ -38,6 +39,6 @@ help:
 	@echo "Available make targets for Nally:"
 	@echo "  all      - Build Nally.app in Release configuration (default target)"
 	@echo "  clean    - Remove build artifacts and derived data cache"
-	@echo "  test     - Execute unit test suite (55 tests across 9 test suites)"
+	@echo "  test     - Execute Swift Testing unit test suites (Debug configuration)"
 	@echo "  install  - Build and install Nally.app to /Applications"
-	@echo "  release  - Package Nally.app for distribution"
+	@echo "  release  - Build, verify code signature, and package Nally.app for distribution"

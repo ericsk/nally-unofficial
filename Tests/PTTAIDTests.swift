@@ -121,9 +121,9 @@ struct PTTAIDTests {
         #expect(ipv6SSH?.target == "bbs@::1")
         #expect(ipv6SSH?.port == 2222)
         
-        // "--" option terminator is always present before target
+        // "--" option terminator and hardened forwarding flags are always present before target
         let args = YLSSH.sshArguments(target: "bbs@ptt.cc", port: 22, loginAsBBS: true)
-        #expect(args == ["-e", "none", "-x", "-p", "22", "--", "bbs@ptt.cc"])
+        #expect(args == ["-e", "none", "-x", "-a", "-o", "ClearAllForwardings=yes", "-p", "22", "--", "bbs@ptt.cc"])
         
         // Telnet port bounds & IPv6 parsing
         #expect(YLTelnet.parseTelnetAddress("ptt.cc:99999") == nil)

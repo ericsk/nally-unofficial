@@ -7,6 +7,9 @@
 //
 
 import Cocoa
+import OSLog
+
+private let connectionLogger = Logger(subsystem: "org.yllan.Nally", category: "Connection")
 
 @MainActor
 public protocol YLConnectionProtocol: AnyObject {
@@ -34,12 +37,12 @@ public protocol YLConnectionProtocol: AnyObject {
 public class YLConnection: NSObject, YLConnectionProtocol {
     @objc(connectionWithAddress:)
     public class func connection(withAddress addr: String) -> YLConnection {
-        NSLog("YLConnection: connectionWithAddress called with: \(addr)")
+        connectionLogger.debug("Creating connection for address: \(addr, privacy: .private)")
         if addr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("ssh://") {
-            NSLog("YLConnection: returning YLSSH")
+            connectionLogger.debug("Selected YLSSH transport")
             return YLSSH()
         } else {
-            NSLog("YLConnection: returning YLTelnet")
+            connectionLogger.debug("Selected YLTelnet transport")
             return YLTelnet()
         }
     }
@@ -55,23 +58,33 @@ public class YLConnection: NSObject, YLConnectionProtocol {
         }
     }
     
+    private var suppressStateNotification: Bool = false
+    
     public override init() {
         super.init()
+        suppressStateNotification = true
         self.icon = NSImage(named: "offline.pdf")
+        suppressStateNotification = false
     }
     
     public static let stateDidChangeNotification = Notification.Name("YLConnectionStateDidChangeNotification")
 
     @objc public dynamic var connected: Bool = false {
         didSet {
+            guard connected != oldValue else { return }
+            suppressStateNotification = true
             if connected {
-                lastTouchDateValue = Date()
+                let now = Date()
+                lastTouchDateValue = now
+                lastUserActivityDate = now
                 icon = NSImage(named: "connect.pdf")
             } else {
                 lastTouchDateValue = nil
+                lastUserActivityDate = nil
                 terminal?.hasMessage = false
                 icon = NSImage(named: "offline.pdf")
             }
+            suppressStateNotification = false
             NotificationCenter.default.post(name: YLConnection.stateDidChangeNotification, object: self)
         }
     }
@@ -80,6 +93,10 @@ public class YLConnection: NSObject, YLConnectionProtocol {
     @objc public dynamic var connectionAddress: String?
     @objc public dynamic var icon: NSImage? {
         didSet {
+            guard !suppressStateNotification else { return }
+            if Self.areSameIcon(icon, oldValue) {
+                return
+            }
             NotificationCenter.default.post(name: YLConnection.stateDidChangeNotification, object: self)
         }
     }
@@ -87,13 +104,43 @@ public class YLConnection: NSObject, YLConnectionProtocol {
     public var site: YLSite?
     
     @objc public var lastTouchDateValue: Date?
+    public private(set) var lastUserActivityDate: Date?
+    public private(set) var isSendingAntiIdlePulse: Bool = false
     
     @objc public func lastTouchDate() -> Date? {
         return lastTouchDateValue
     }
     
+    internal func recordOutboundActivity() {
+        let now = Date()
+        lastTouchDateValue = now
+        if !isSendingAntiIdlePulse {
+            lastUserActivityDate = now
+            if connected && Self.isSleepIcon(icon) {
+                icon = NSImage(named: "connect.pdf")
+            }
+        }
+    }
+    
+    private static func isSleepIcon(_ image: NSImage?) -> Bool {
+        guard let name = image?.name() else { return false }
+        return name == "sleep" || name == "sleep.pdf"
+    }
+    
+    private static func areSameIcon(_ lhs: NSImage?, _ rhs: NSImage?) -> Bool {
+        if lhs === rhs {
+            return true
+        }
+        if let lhsName = lhs?.name(), let rhsName = rhs?.name() {
+            return lhsName == rhsName
+        }
+        return false
+    }
+    
     @objc public func sendAntiIdlePulse() {
         guard connected else { return }
+        isSendingAntiIdlePulse = true
+        defer { isSendingAntiIdlePulse = false }
         var nulByte: UInt8 = 0x00
         sendBytes(&nulByte, length: 1)
     }
