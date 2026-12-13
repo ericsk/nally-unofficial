@@ -93,6 +93,7 @@ public final class AppState {
 
     // SwiftUI Tab Bar & Command state
     public var tabs: [TabInfo] = []
+    public var isMainWindowKey: Bool = false
     public var isActiveTabConnected: Bool = false
     public var hasActiveTerminal: Bool = false
     public var activeTabEncoding: YLEncoding = .YLBig5Encoding
@@ -108,8 +109,13 @@ public final class AppState {
         tabs.count
     }
 
+    public var shouldShowCloseTabMenuItem: Bool {
+        isMainWindowKey && hasTabs
+    }
+
     @ObservationIgnored private var lastSelectedTabID: ObjectIdentifier?
     @ObservationIgnored private var stateObserver: NSObjectProtocol?
+    @ObservationIgnored internal var keyWindowProvider: @MainActor () -> NSWindow? = { NSApp.keyWindow }
 
     public init() {
         let exif = YLExifController()
@@ -119,6 +125,7 @@ public final class AppState {
 
         self.exifController = exif
         self.controller = ctrl
+        ctrl.appState = self
 
         // 1. Setup controllers programmatically
         ctrl.setupProgrammatically()
@@ -175,6 +182,48 @@ public final class AppState {
 
     public func cancelPendingExternalSSHURL() {
         pendingExternalSSHURL = nil
+    }
+
+    /// Authoritative live check for whether Cmd+W should close the active tab
+    /// rather than closing the key window.
+    public func shouldCloseTabOnCloseCommand(keyWindow: NSWindow?) -> Bool {
+        guard let mainWindow = controller._mainWindow,
+              let keyWindow,
+              keyWindow === mainWindow else {
+            return false
+        }
+        let liveTabCount = controller._telnetView?.numberOfTabViewItems ?? tabs.count
+        return liveTabCount > 0
+    }
+
+    public func shouldCloseTabOnCloseCommand() -> Bool {
+        shouldCloseTabOnCloseCommand(keyWindow: keyWindowProvider())
+    }
+
+    /// Handles File > Close Tab / Close Window (Cmd+W).
+    /// Returns true if a tab close was initiated, or false if forwarded to window close (or no-op).
+    @discardableResult
+    public func performCloseCommand(keyWindow: NSWindow?) -> Bool {
+        if shouldCloseTabOnCloseCommand(keyWindow: keyWindow) {
+            controller.closeTab(nil)
+            return true
+        }
+        keyWindow?.performClose(nil)
+        return false
+    }
+
+    @discardableResult
+    public func performCloseCommand() -> Bool {
+        performCloseCommand(keyWindow: keyWindowProvider())
+    }
+
+    /// Handles File > Close Window (Cmd+Shift+W).
+    public func performCloseWindowCommand(keyWindow: NSWindow?) {
+        keyWindow?.performClose(nil)
+    }
+
+    public func performCloseWindowCommand() {
+        performCloseWindowCommand(keyWindow: keyWindowProvider())
     }
 
     public func syncTabs(from telnetView: YLView, updateAddressText: Bool = false) {
@@ -599,13 +648,6 @@ struct MainSwiftUIWindowView: View {
             MainContentView(controller: appState.controller)
         }
         .background(Color.black)
-        .focusedValue(
-            \.mainWindowActions,
-            MainWindowFocusActions(
-                closeCurrentTab: { appState.controller.closeTab(nil) },
-                hasTabs: appState.hasTabs
-            )
-        )
         .toolbar(id: "main") {
             ToolbarItem(id: "sites") {
                 Button {

@@ -701,4 +701,482 @@ struct AppUIStateTests {
         let didRedrawWhenUnchanged = view.configure()
         #expect(didRedrawWhenUnchanged == false)
     }
+
+    // MARK: - Cmd+W Close Tab / Close Window Regression Tests
+
+    @MainActor
+    private final class SpyCloseWindow: NSWindow {
+        var performCloseCount = 0
+
+        override var canBecomeKey: Bool { true }
+
+        override func performClose(_ sender: Any?) {
+            performCloseCount += 1
+        }
+    }
+
+    private func makeCommandWEvent(
+        windowNumber: Int,
+        modifiers: NSEvent.ModifierFlags = [.command]
+    ) -> NSEvent {
+        if let cgEvent = CGEvent(keyboardEventSource: nil, virtualKey: 13, keyDown: true) {
+            var cgFlags: CGEventFlags = []
+            if modifiers.contains(.command) { cgFlags.insert(.maskCommand) }
+            if modifiers.contains(.shift) { cgFlags.insert(.maskShift) }
+            if modifiers.contains(.option) { cgFlags.insert(.maskAlternate) }
+            if modifiers.contains(.control) { cgFlags.insert(.maskControl) }
+            cgEvent.flags = cgFlags
+            if let nsEvent = NSEvent(cgEvent: cgEvent) {
+                return nsEvent
+            }
+        }
+        let charsIgnoringMods = modifiers.contains(.shift) ? "W" : "w"
+        return NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: modifiers,
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: windowNumber,
+            context: nil,
+            characters: "w",
+            charactersIgnoringModifiers: charsIgnoringMods,
+            isARepeat: false,
+            keyCode: 13
+        )!
+    }
+
+    private func makeTestWindowWithTerminalAndAddressBar() -> (
+        window: SpyCloseWindow,
+        telnetView: YLView,
+        addressField: FocusableAddressTextField
+    ) {
+        let window = SpyCloseWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        let container = NSView(frame: window.contentRect(forFrameRect: window.frame))
+        let addressField = FocusableAddressTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 22))
+        let telnetView = YLView(frame: NSRect(x: 0, y: 30, width: 800, height: 570))
+        container.addSubview(addressField)
+        container.addSubview(telnetView)
+        window.contentView = container
+        return (window, telnetView, addressField)
+    }
+
+    private func makeDisconnectedTab(name: String) -> NSTabViewItem {
+        let conn = YLConnection()
+        conn.connectionName = name
+        conn.connectionAddress = "\(name.lowercased()).example.com"
+        conn.connected = false
+        let item = NSTabViewItem(identifier: conn)
+        item.label = name
+        return item
+    }
+
+    private func collectExactCommandWItems(in mainMenu: NSMenu) -> [NSMenuItem] {
+        var matches: [NSMenuItem] = []
+        let relevantModifiers: NSEvent.ModifierFlags = [.command, .shift, .option, .control]
+        for topItem in mainMenu.items {
+            guard let submenu = topItem.submenu else { continue }
+            submenu.delegate?.menuNeedsUpdate?(submenu)
+            submenu.update()
+            for item in submenu.items where !item.isHidden && !item.isSeparatorItem {
+                let mods = item.keyEquivalentModifierMask.intersection(relevantModifiers)
+                if item.keyEquivalent == "w" && mods == [.command] {
+                    matches.append(item)
+                }
+            }
+        }
+        return matches
+    }
+
+    @Test("Runtime NSApp.mainMenu Has Single Cmd+W Item Without System performClose Duplicate and Dynamic Title")
+    func testMainMenuSingleCmdWItemAndDynamicTitle() async throws {
+        guard let mainMenu = NSApp.mainMenu,
+              let fileMenu = mainMenu.items.dropFirst().first?.submenu else {
+            Issue.record("Expected NSApp.mainMenu with File submenu")
+            return
+        }
+
+        let appState = AppState.shared
+        let controller = appState.controller
+        let savedMainWindow = controller._mainWindow
+        let savedTelnetView = controller._telnetView
+        let savedAddressField = controller.addressTextField
+        let savedIsKey = appState.isMainWindowKey
+        let savedProvider = appState.keyWindowProvider
+
+        let (spyWindow, testTelnetView, addressField) = makeTestWindowWithTerminalAndAddressBar()
+        controller._telnetView = testTelnetView
+        testTelnetView.delegate = controller
+        controller.addressTextField = addressField
+        controller._mainWindow = spyWindow
+        spyWindow.delegate = controller
+
+        defer {
+            spyWindow.delegate = nil
+            testTelnetView.delegate = nil
+            controller._mainWindow = savedMainWindow
+            controller._telnetView = savedTelnetView
+            controller.addressTextField = savedAddressField
+            appState.isMainWindowKey = savedIsKey
+            appState.keyWindowProvider = savedProvider
+            if let savedTelnetView {
+                appState.syncTabs(from: savedTelnetView, updateAddressText: false)
+            }
+        }
+
+        let closeTabTitle = NSLocalizedString("Close Tab", comment: "Menu")
+        let closeWindowTitle = NSLocalizedString("Close Window", comment: "Menu")
+        let relevantModifiers: NSEvent.ModifierFlags = [.command, .shift, .option, .control]
+
+        // 1. Main window key + 0 tabs: single Cmd+W titled "Close Window", no system performClose:, no Shift+Cmd+W duplicate
+        appState.syncTabs(from: testTelnetView, updateAddressText: false)
+        controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification, object: spyWindow))
+        try await Task.sleep(for: .milliseconds(50))
+
+        let zeroTabCmdW = collectExactCommandWItems(in: mainMenu)
+        #expect(zeroTabCmdW.count == 1)
+        #expect(zeroTabCmdW.first?.title == closeWindowTitle)
+        #expect(fileMenu.items.contains { $0.action == #selector(NSWindow.performClose(_:)) } == false)
+        #expect(fileMenu.items.contains {
+            !$0.isHidden && $0.keyEquivalent.lowercased() == "w"
+                && $0.keyEquivalentModifierMask.intersection(relevantModifiers) == [.command, .shift]
+        } == false)
+
+        // 2. Main window key + 2 tabs: single Cmd+W titled "Close Tab" + explicit "Close Window" (Cmd+Shift+W)
+        let tab1 = makeDisconnectedTab(name: "PTT1")
+        let tab2 = makeDisconnectedTab(name: "PTT2")
+        testTelnetView.addTabViewItem(tab1)
+        testTelnetView.addTabViewItem(tab2)
+        testTelnetView.selectTabViewItem(tab2)
+        try await Task.sleep(for: .milliseconds(50))
+
+        let multiTabCmdW = collectExactCommandWItems(in: mainMenu)
+        #expect(multiTabCmdW.count == 1)
+        #expect(multiTabCmdW.first?.title == closeTabTitle)
+        #expect(fileMenu.items.contains { $0.action == #selector(NSWindow.performClose(_:)) } == false)
+        let shiftCmdWItems = fileMenu.items.filter {
+            !$0.isHidden && $0.keyEquivalent.lowercased() == "w"
+                && $0.keyEquivalentModifierMask.intersection(relevantModifiers) == [.command, .shift]
+        }
+        #expect(shiftCmdWItems.count == 1)
+        #expect(shiftCmdWItems.first?.title == closeWindowTitle)
+
+        // 3. Auxiliary window becomes key (main window resigns key) while 2 tabs stay open:
+        // single Cmd+W reverts to "Close Window"
+        controller.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: spyWindow))
+        try await Task.sleep(for: .milliseconds(50))
+
+        let auxKeyCmdW = collectExactCommandWItems(in: mainMenu)
+        #expect(auxKeyCmdW.count == 1)
+        #expect(auxKeyCmdW.first?.title == closeWindowTitle)
+        #expect(fileMenu.items.contains { $0.action == #selector(NSWindow.performClose(_:)) } == false)
+    }
+
+    @Test("Multi-Tab Cmd+W Closes Only Active Tab With YLView and AddressBarTextField First Responders")
+    func testMultiTabCmdWClosesOnlyActiveTabAcrossResponders() async throws {
+        guard let mainMenu = NSApp.mainMenu else {
+            Issue.record("NSApp.mainMenu is nil")
+            return
+        }
+
+        let appState = AppState.shared
+        let controller = appState.controller
+        let savedMainWindow = controller._mainWindow
+        let savedTelnetView = controller._telnetView
+        let savedAddressField = controller.addressTextField
+        let savedIsKey = appState.isMainWindowKey
+        let savedProvider = appState.keyWindowProvider
+
+        let (spyWindow, testTelnetView, addressField) = makeTestWindowWithTerminalAndAddressBar()
+        controller._telnetView = testTelnetView
+        testTelnetView.delegate = controller
+        controller.addressTextField = addressField
+        controller._mainWindow = spyWindow
+        spyWindow.delegate = controller
+        appState.keyWindowProvider = { spyWindow }
+        controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification, object: spyWindow))
+
+        defer {
+            spyWindow.delegate = nil
+            testTelnetView.delegate = nil
+            controller._mainWindow = savedMainWindow
+            controller._telnetView = savedTelnetView
+            controller.addressTextField = savedAddressField
+            appState.isMainWindowKey = savedIsKey
+            appState.keyWindowProvider = savedProvider
+            if let savedTelnetView {
+                appState.syncTabs(from: savedTelnetView, updateAddressText: false)
+            }
+        }
+
+        // Case A: YLView is first responder with 2 tabs open -> Cmd+W closes ONLY tab2, window stays open
+        let tab1 = makeDisconnectedTab(name: "Tab1")
+        let tab2 = makeDisconnectedTab(name: "Tab2")
+        testTelnetView.addTabViewItem(tab1)
+        testTelnetView.addTabViewItem(tab2)
+        testTelnetView.selectTabViewItem(tab2)
+        #expect(spyWindow.makeFirstResponder(testTelnetView) == true)
+        #expect(spyWindow.firstResponder === testTelnetView)
+        try await Task.sleep(for: .milliseconds(30))
+
+        let event1 = makeCommandWEvent(windowNumber: spyWindow.windowNumber)
+        #expect(spyWindow.performKeyEquivalent(with: event1) == false)
+        #expect(mainMenu.performKeyEquivalent(with: event1) == true)
+
+        #expect(testTelnetView.numberOfTabViewItems == 1)
+        #expect(testTelnetView.selectedTabViewItem === tab1)
+        #expect(appState.tabCount == 1)
+        #expect(spyWindow.performCloseCount == 0)
+
+        // Case B: AddressBarTextField is first responder with 2 tabs open -> Cmd+W closes ONLY tab3, window stays open
+        let tab3 = makeDisconnectedTab(name: "Tab3")
+        testTelnetView.addTabViewItem(tab3)
+        testTelnetView.selectTabViewItem(tab3)
+        #expect(spyWindow.makeFirstResponder(addressField) == true)
+        addressField.selectText(nil)
+        let responder = spyWindow.firstResponder
+        #expect(responder === addressField || (responder as? NSText)?.delegate === addressField)
+        try await Task.sleep(for: .milliseconds(30))
+
+        let event2 = makeCommandWEvent(windowNumber: spyWindow.windowNumber)
+        #expect(spyWindow.performKeyEquivalent(with: event2) == false)
+        #expect(mainMenu.performKeyEquivalent(with: event2) == true)
+
+        #expect(testTelnetView.numberOfTabViewItems == 1)
+        #expect(testTelnetView.selectedTabViewItem === tab1)
+        #expect(appState.tabCount == 1)
+        #expect(spyWindow.performCloseCount == 0)
+
+        // Case C: Explicit Cmd+Shift+W closes the window even when tabs exist
+        let tab4 = makeDisconnectedTab(name: "Tab4")
+        testTelnetView.addTabViewItem(tab4)
+        testTelnetView.selectTabViewItem(tab4)
+        try await Task.sleep(for: .milliseconds(50))
+
+        let shiftEvent = makeCommandWEvent(windowNumber: spyWindow.windowNumber, modifiers: [.command, .shift])
+        #expect(spyWindow.performKeyEquivalent(with: shiftEvent) == false)
+        #expect(mainMenu.performKeyEquivalent(with: shiftEvent) == true)
+        #expect(spyWindow.performCloseCount == 1)
+    }
+
+    @Test("Single-Tab Cmd+W Leaves Empty Window Open, Then Zero-Tab Cmd+W Closes Main Window")
+    func testSingleTabThenZeroTabCmdWBehavior() async throws {
+        guard let mainMenu = NSApp.mainMenu else {
+            Issue.record("NSApp.mainMenu is nil")
+            return
+        }
+
+        let appState = AppState.shared
+        let controller = appState.controller
+        let savedMainWindow = controller._mainWindow
+        let savedTelnetView = controller._telnetView
+        let savedAddressField = controller.addressTextField
+        let savedIsKey = appState.isMainWindowKey
+        let savedProvider = appState.keyWindowProvider
+
+        let (spyWindow, testTelnetView, addressField) = makeTestWindowWithTerminalAndAddressBar()
+        controller._telnetView = testTelnetView
+        testTelnetView.delegate = controller
+        controller.addressTextField = addressField
+        controller._mainWindow = spyWindow
+        spyWindow.delegate = controller
+        appState.keyWindowProvider = { spyWindow }
+        controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification, object: spyWindow))
+
+        defer {
+            spyWindow.delegate = nil
+            testTelnetView.delegate = nil
+            controller._mainWindow = savedMainWindow
+            controller._telnetView = savedTelnetView
+            controller.addressTextField = savedAddressField
+            appState.isMainWindowKey = savedIsKey
+            appState.keyWindowProvider = savedProvider
+            if let savedTelnetView {
+                appState.syncTabs(from: savedTelnetView, updateAddressText: false)
+            }
+        }
+
+        // 1. Single tab with YLView first responder -> closes tab (1 -> 0), window stays open
+        let onlyTab = makeDisconnectedTab(name: "Solo")
+        testTelnetView.addTabViewItem(onlyTab)
+        testTelnetView.selectTabViewItem(onlyTab)
+        #expect(spyWindow.makeFirstResponder(testTelnetView) == true)
+        try await Task.sleep(for: .milliseconds(30))
+
+        let cmdW1 = makeCommandWEvent(windowNumber: spyWindow.windowNumber)
+        #expect(spyWindow.performKeyEquivalent(with: cmdW1) == false)
+        #expect(mainMenu.performKeyEquivalent(with: cmdW1) == true)
+        #expect(testTelnetView.numberOfTabViewItems == 0)
+        #expect(appState.hasTabs == false)
+        #expect(spyWindow.performCloseCount == 0)
+
+        // 2. Single tab with AddressBarTextField first responder -> closes tab (1 -> 0), window stays open
+        let soloAddrTab = makeDisconnectedTab(name: "SoloAddr")
+        testTelnetView.addTabViewItem(soloAddrTab)
+        testTelnetView.selectTabViewItem(soloAddrTab)
+        #expect(spyWindow.makeFirstResponder(addressField) == true)
+        addressField.selectText(nil)
+        let responder = spyWindow.firstResponder
+        #expect(responder === addressField || (responder as? NSText)?.delegate === addressField)
+        try await Task.sleep(for: .milliseconds(30))
+
+        let cmdW2 = makeCommandWEvent(windowNumber: spyWindow.windowNumber)
+        #expect(spyWindow.performKeyEquivalent(with: cmdW2) == false)
+        #expect(mainMenu.performKeyEquivalent(with: cmdW2) == true)
+        #expect(testTelnetView.numberOfTabViewItems == 0)
+        #expect(appState.hasTabs == false)
+        #expect(spyWindow.performCloseCount == 0)
+
+        // 3. Zero tabs with main window key -> Cmd+W closes the main window via performClose
+        try await Task.sleep(for: .milliseconds(30))
+        let cmdW3 = makeCommandWEvent(windowNumber: spyWindow.windowNumber)
+        #expect(spyWindow.performKeyEquivalent(with: cmdW3) == false)
+        #expect(mainMenu.performKeyEquivalent(with: cmdW3) == true)
+        #expect(spyWindow.performCloseCount == 1)
+    }
+
+    @Test("Auxiliary Window Key With Multi-Tab Main Window Closes Only Auxiliary Window")
+    func testAuxiliaryWindowCmdWPreservesMainWindowTabs() async throws {
+        guard let mainMenu = NSApp.mainMenu else {
+            Issue.record("NSApp.mainMenu is nil")
+            return
+        }
+
+        let appState = AppState.shared
+        let controller = appState.controller
+        let savedMainWindow = controller._mainWindow
+        let savedTelnetView = controller._telnetView
+        let savedAddressField = controller.addressTextField
+        let savedIsKey = appState.isMainWindowKey
+        let savedProvider = appState.keyWindowProvider
+
+        let (spyMainWindow, testTelnetView, addressField) = makeTestWindowWithTerminalAndAddressBar()
+        let auxWindow = SpyCloseWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 480, height: 360),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+
+        controller._telnetView = testTelnetView
+        testTelnetView.delegate = controller
+        controller.addressTextField = addressField
+        controller._mainWindow = spyMainWindow
+        spyMainWindow.delegate = controller
+
+        defer {
+            spyMainWindow.delegate = nil
+            testTelnetView.delegate = nil
+            controller._mainWindow = savedMainWindow
+            controller._telnetView = savedTelnetView
+            controller.addressTextField = savedAddressField
+            appState.isMainWindowKey = savedIsKey
+            appState.keyWindowProvider = savedProvider
+            if let savedTelnetView {
+                appState.syncTabs(from: savedTelnetView, updateAddressText: false)
+            }
+        }
+
+        // Open 2 tabs in main window
+        let tab1 = makeDisconnectedTab(name: "Main1")
+        let tab2 = makeDisconnectedTab(name: "Main2")
+        testTelnetView.addTabViewItem(tab1)
+        testTelnetView.addTabViewItem(tab2)
+        testTelnetView.selectTabViewItem(tab2)
+
+        // Auxiliary window (Sites / Settings / EXIF / ImagePreviewer) becomes key
+        controller.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: spyMainWindow))
+        appState.keyWindowProvider = { auxWindow }
+        try await Task.sleep(for: .milliseconds(30))
+
+        #expect(appState.isMainWindowKey == false)
+        #expect(appState.shouldShowCloseTabMenuItem == false)
+
+        let cmdW = makeCommandWEvent(windowNumber: auxWindow.windowNumber)
+        #expect(auxWindow.performKeyEquivalent(with: cmdW) == false)
+        #expect(mainMenu.performKeyEquivalent(with: cmdW) == true)
+
+        #expect(auxWindow.performCloseCount == 1)
+        #expect(spyMainWindow.performCloseCount == 0)
+        #expect(testTelnetView.numberOfTabViewItems == 2)
+        #expect(testTelnetView.selectedTabViewItem === tab2)
+        #expect(appState.tabCount == 2)
+    }
+
+    @Test("Main Window Key Lifecycle Tracking, Live Check Against Stale State, and ConfirmOnClose Respect")
+    func testWindowKeyLifecycleAndConfirmOnClose() {
+        let savedConfirm = UserDefaults.standard.object(forKey: "ConfirmOnClose")
+        defer {
+            if let savedConfirm {
+                UserDefaults.standard.set(savedConfirm, forKey: "ConfirmOnClose")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "ConfirmOnClose")
+            }
+        }
+
+        let appState = AppState()
+        let controller = appState.controller
+        let (spyWindow, testTelnetView, addressField) = makeTestWindowWithTerminalAndAddressBar()
+        controller._telnetView = testTelnetView
+        testTelnetView.delegate = controller
+        controller.addressTextField = addressField
+        defer {
+            if let sheet = spyWindow.attachedSheet {
+                spyWindow.endSheet(sheet)
+            }
+            spyWindow.delegate = nil
+            testTelnetView.delegate = nil
+            controller.stopTimers()
+        }
+
+        // setupWindow wires delegate and syncs key state
+        controller.setupWindow(spyWindow)
+        #expect(controller._mainWindow === spyWindow)
+        #expect(spyWindow.delegate === controller)
+        #expect(appState.isMainWindowKey == spyWindow.isKeyWindow)
+
+        // Delegate key/close callbacks update AppState.isMainWindowKey
+        controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification, object: spyWindow))
+        #expect(appState.isMainWindowKey == true)
+        controller.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: spyWindow))
+        #expect(appState.isMainWindowKey == false)
+        controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification, object: spyWindow))
+        #expect(appState.isMainWindowKey == true)
+        controller.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: spyWindow))
+        #expect(appState.isMainWindowKey == false)
+
+        // Even if cached isMainWindowKey is stale (false), authoritative live keyWindow check closes ONLY the active tab
+        let tab1 = makeDisconnectedTab(name: "Stale1")
+        let tab2 = makeDisconnectedTab(name: "Stale2")
+        testTelnetView.addTabViewItem(tab1)
+        testTelnetView.addTabViewItem(tab2)
+        testTelnetView.selectTabViewItem(tab2)
+        #expect(appState.isMainWindowKey == false)
+
+        let closedTab = appState.performCloseCommand(keyWindow: spyWindow)
+        #expect(closedTab == true)
+        #expect(testTelnetView.numberOfTabViewItems == 1)
+        #expect(spyWindow.performCloseCount == 0)
+
+        // Connected tab with ConfirmOnClose = true presents confirmation sheet instead of closing tab or window
+        UserDefaults.standard.set(true, forKey: "ConfirmOnClose")
+        let connectedConn = YLConnection()
+        connectedConn.connectionName = "ActivePTT"
+        connectedConn.connected = true
+        let connectedTab = NSTabViewItem(identifier: connectedConn)
+        testTelnetView.addTabViewItem(connectedTab)
+        testTelnetView.selectTabViewItem(connectedTab)
+
+        let handledConnected = appState.performCloseCommand(keyWindow: spyWindow)
+        #expect(handledConnected == true)
+        #expect(testTelnetView.numberOfTabViewItems == 2)
+        #expect(spyWindow.performCloseCount == 0)
+        if let sheet = spyWindow.attachedSheet {
+            spyWindow.endSheet(sheet)
+        }
+    }
 }

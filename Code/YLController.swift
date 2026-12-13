@@ -26,6 +26,7 @@ public class YLController: NSObject, NSWindowDelegate {
     @ObservationIgnored public var _telnetView: YLView?
     @ObservationIgnored public weak var _exifController: YLExifController?
     @ObservationIgnored public weak var addressTextField: NSTextField?
+    @ObservationIgnored public weak var appState: AppState?
 
     public var sitesList: [YLSite] = []
     public var storageErrorMessage: String?
@@ -168,12 +169,21 @@ public class YLController: NSObject, NSWindowDelegate {
         window.setFrame(frame, display: true, animate: false)
     }
 
+    internal func syncMainWindowKeyState(_ isKey: Bool) {
+        if let appState {
+            appState.isMainWindowKey = isKey
+        } else if self === AppState.shared.controller {
+            AppState.shared.isMainWindowKey = isKey
+        }
+    }
+
     @objc(setupWindow:)
     public func setupWindow(_ window: NSWindow) {
         self._mainWindow = window
         if window.delegate !== self {
             window.delegate = self
         }
+        syncMainWindowKeyState(window.isKeyWindow)
         guard configuredWindow !== window else { return }
         configuredWindow = window
 

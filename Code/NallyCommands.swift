@@ -1,24 +1,7 @@
 import SwiftUI
 
-struct MainWindowFocusActions {
-    let closeCurrentTab: @MainActor () -> Void
-    let hasTabs: Bool
-}
-
-private struct MainWindowFocusActionsKey: FocusedValueKey {
-    typealias Value = MainWindowFocusActions
-}
-
-extension FocusedValues {
-    var mainWindowActions: MainWindowFocusActions? {
-        get { self[MainWindowFocusActionsKey.self] }
-        set { self[MainWindowFocusActionsKey.self] = newValue }
-    }
-}
-
 struct NallyCommands: Commands {
     @Environment(\.openWindow) private var openWindow
-    @FocusedValue(\.mainWindowActions) private var mainWindowActions
     private var appState: AppState { AppState.shared }
 
     var body: some Commands {
@@ -39,17 +22,10 @@ struct NallyCommands: Commands {
                 appState.controller.openLocation(nil)
             }
             .keyboardShortcut("l", modifiers: .command)
+        }
 
-            Divider()
-
-            Button(mainWindowActions?.hasTabs == true ? "Close Tab" : "Close Window") {
-                if let actions = mainWindowActions, actions.hasTabs {
-                    actions.closeCurrentTab()
-                } else {
-                    NSApp.keyWindow?.performClose(nil)
-                }
-            }
-            .keyboardShortcut("w", modifiers: .command)
+        CommandGroup(replacing: .saveItem) {
+            FileCloseCommands(appState: appState)
         }
 
         CommandMenu("Connection") {
@@ -81,6 +57,26 @@ struct NallyCommands: Commands {
 
         CommandGroup(after: .windowList) {
             TabNavigationCommands(appState: appState)
+        }
+    }
+}
+
+private struct FileCloseCommands: View {
+    var appState: AppState
+
+    var body: some View {
+        let showsCloseTab = appState.shouldShowCloseTabMenuItem
+
+        Button(showsCloseTab ? LocalizedStringKey("Close Tab") : LocalizedStringKey("Close Window")) {
+            appState.performCloseCommand()
+        }
+        .keyboardShortcut("w", modifiers: .command)
+
+        if showsCloseTab {
+            Button("Close Window") {
+                appState.performCloseWindowCommand()
+            }
+            .keyboardShortcut("w", modifiers: [.command, .shift])
         }
     }
 }

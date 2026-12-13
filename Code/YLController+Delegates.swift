@@ -120,6 +120,13 @@ extension YLController {
     }
 
     @objc public func windowDidBecomeKey(_ notification: Notification) {
+        if let window = notification.object as? NSWindow {
+            if window === _mainWindow {
+                syncMainWindowKeyState(true)
+            }
+        } else {
+            syncMainWindowKeyState(true)
+        }
         guard let tv = _telnetView else { return }
         tv.frontMostTerminal()?.setAllDirty()
         tv.updateBackedImage()
@@ -128,6 +135,23 @@ extension YLController {
     }
 
     @objc public func windowDidResignKey(_ notification: Notification) {
+        if let window = notification.object as? NSWindow {
+            if window === _mainWindow {
+                syncMainWindowKeyState(false)
+            }
+        } else {
+            syncMainWindowKeyState(false)
+        }
+    }
+
+    @objc public func windowWillClose(_ notification: Notification) {
+        if let window = notification.object as? NSWindow {
+            if window === _mainWindow {
+                syncMainWindowKeyState(false)
+            }
+        } else {
+            syncMainWindowKeyState(false)
+        }
     }
 
     @objc public func windowDidChangeOcclusionState(_ notification: Notification) {
@@ -179,8 +203,9 @@ extension YLController {
 
     @MainActor
     @objc public func tabView(_ tabView: YLView, didSelect tabViewItem: NSTabViewItem?) {
+        let targetState = appState ?? AppState.shared
         guard let conn = tabViewItem?.connection else {
-            AppState.shared.syncTabs(from: tabView, updateAddressText: true)
+            targetState.syncTabs(from: tabView, updateAddressText: true)
             updateBlinkTimerState()
             return
         }
@@ -189,7 +214,7 @@ extension YLController {
         }
         conn.terminal?.hasMessage = false
 
-        AppState.shared.syncTabs(from: tabView, updateAddressText: true)
+        targetState.syncTabs(from: tabView, updateAddressText: true)
         NotificationCenter.default.post(name: YLController.encodingDidChangeNotification, object: conn.terminal)
         updateBlinkTimerState()
     }
@@ -207,7 +232,7 @@ extension YLController {
     @MainActor
     @objc public func tabViewDidChangeNumberOfTabViewItems(_ tabView: YLView) {
         refreshTabLabelNumber(tabView)
-        AppState.shared.syncTabs(from: tabView, updateAddressText: false)
+        (appState ?? AppState.shared).syncTabs(from: tabView, updateAddressText: false)
         updateBlinkTimerState()
         updateAntiIdleTimerState()
         saveLastConnectionsIfNeeded()

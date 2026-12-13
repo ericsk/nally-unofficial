@@ -206,7 +206,7 @@ extension YLController {
 
     @IBAction public func closeTab(_ sender: Any?) {
         guard let tv = _telnetView, tv.numberOfTabViewItems > 0 else { return }
-        guard let tabItem = tv.selectedTabViewItem else { return }
+        guard let tabItem = tv.selectedTabViewItem ?? tv.tabViewItems.last else { return }
         closeTabViewItem(tabItem)
     }
 
