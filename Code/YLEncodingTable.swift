@@ -1,95 +1,88 @@
 import Foundation
+import os
 
 @objc(YLEncodingTable)
 @objcMembers
-public class YLEncodingTable: NSObject {
-    private struct Tables: Sendable {
-        let g2u: [UInt16]
-        let b2u: [UInt16]
-        let u2b: [UInt16]
-        let u2g: [UInt16]
-    }
-    
-    private static let tables: Tables = {
-        var g2uTable = [UInt16](repeating: 0, count: 32768)
-        var b2uTable = [UInt16](repeating: 0, count: 32768)
-        var u2bTable = [UInt16](repeating: 0, count: 65536)
-        var u2gTable = [UInt16](repeating: 0, count: 65536)
-        
-        loadTable(name: "g2u", into: &g2uTable)
-        loadTable(name: "b2u", into: &b2uTable)
-        
-        // Build reverse tables
-        for i in 0..<32768 {
-            let u2bIdx = Int(b2uTable[i])
-            u2bTable[u2bIdx] = UInt16(i + 0x8000)
-            
-            let u2gIdx = Int(g2uTable[i])
-            u2gTable[u2gIdx] = UInt16(i + 0x8000)
-        }
-        
-        return Tables(g2u: g2uTable, b2u: b2uTable, u2b: u2bTable, u2g: u2gTable)
-    }()
-    
-    private static func loadTable(name: String, into table: inout [UInt16]) {
-        guard let url = Bundle.main.url(forResource: name, withExtension: "bin") else {
-            // If running inside unit tests, Bundle.main might not contain the resource, so try bundle for self class
-            let testBundle = Bundle(for: YLEncodingTable.self)
-            if let testUrl = testBundle.url(forResource: name, withExtension: "bin") {
+public final class YLEncodingTable: NSObject {
+    private static let logger = Logger(subsystem: "org.yllan.Nally", category: "EncodingTable")
+
+    // Split static ContiguousArray tables eliminate multi-array struct copy / ARC traffic per lookup
+    private static let g2uTable: ContiguousArray<UInt16> = loadForwardTable(name: "g2u")
+    private static let b2uTable: ContiguousArray<UInt16> = loadForwardTable(name: "b2u")
+    private static let u2bTable: ContiguousArray<UInt16> = buildReverseTable(from: b2uTable)
+    private static let u2gTable: ContiguousArray<UInt16> = buildReverseTable(from: g2uTable)
+
+    private static func loadForwardTable(name: String) -> ContiguousArray<UInt16> {
+        var table = ContiguousArray<UInt16>(repeating: 0, count: 32768)
+        if let url = Bundle.main.url(forResource: name, withExtension: "bin") {
+            loadTableAtUrl(url, into: &table)
+        } else {
+            let classBundle = Bundle(for: YLEncodingTable.self)
+            if let testUrl = classBundle.url(forResource: name, withExtension: "bin") {
                 loadTableAtUrl(testUrl, into: &table)
             } else {
-                NSLog("Failed to locate \(name).bin in any bundle")
+                logger.error("Failed to locate \(name, privacy: .public).bin in any bundle")
             }
-            return
         }
-        loadTableAtUrl(url, into: &table)
+        return table
     }
-    
-    private static func loadTableAtUrl(_ url: URL, into table: inout [UInt16]) {
+
+    private static func buildReverseTable(from forward: ContiguousArray<UInt16>) -> ContiguousArray<UInt16> {
+        var reverse = ContiguousArray<UInt16>(repeating: 0, count: 65536)
+        for i in 0..<forward.count {
+            let unicodeVal = Int(forward[i])
+            if unicodeVal != 0 {
+                reverse[unicodeVal] = UInt16(i + 0x8000)
+            }
+        }
+        return reverse
+    }
+
+    private static func loadTableAtUrl(_ url: URL, into table: inout ContiguousArray<UInt16>) {
         do {
             let data = try Data(contentsOf: url)
-            data.withUnsafeBytes { buffer in
-                if let baseAddress = buffer.baseAddress {
-                    let count = min(table.count, buffer.count / 2)
-                    let ptr = baseAddress.bindMemory(to: UInt16.self, capacity: count)
-                    for i in 0..<count {
-                        table[i] = ptr[i]
-                    }
+            let maxBytes = table.count * MemoryLayout<UInt16>.stride
+            let byteCount = min(maxBytes, data.count - (data.count % MemoryLayout<UInt16>.stride))
+            guard byteCount > 0 else { return }
+            table.withUnsafeMutableBytes { dst in
+                guard let dstBase = dst.baseAddress else { return }
+                data.withUnsafeBytes { src in
+                    guard let srcBase = src.baseAddress else { return }
+                    memcpy(dstBase, srcBase, byteCount)
                 }
             }
         } catch {
-            NSLog("Failed to load \(url): \(error)")
+            logger.error("Failed to load encoding table \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
         }
     }
-    
+
     public static func ensureLoaded() {
-        _ = tables
+        _ = g2uTable.count
+        _ = b2uTable.count
+        _ = u2bTable.count
+        _ = u2gTable.count
     }
-    
+
     public static func lookupBig5(_ index: UInt16) -> UInt16 {
         let idx = Int(index)
-        let b2u = tables.b2u
-        return idx < b2u.count ? b2u[idx] : 0
+        return idx < b2uTable.count ? b2uTable[idx] : 0
     }
-    
+
     public static func lookupGBK(_ index: UInt16) -> UInt16 {
         let idx = Int(index)
-        let g2u = tables.g2u
-        return idx < g2u.count ? g2u[idx] : 0
+        return idx < g2uTable.count ? g2uTable[idx] : 0
     }
-    
+
     public static func lookupU2B(_ val: UInt16) -> UInt16 {
         let idx = Int(val)
-        let u2b = tables.u2b
-        return idx < u2b.count ? u2b[idx] : 0
+        return idx < u2bTable.count ? u2bTable[idx] : 0
     }
-    
+
     public static func lookupU2G(_ val: UInt16) -> UInt16 {
         let idx = Int(val)
-        let u2g = tables.u2g
-        return idx < u2g.count ? u2g[idx] : 0
+        return idx < u2gTable.count ? u2gTable[idx] : 0
     }
-    
+
     public static func initTable() {
         ensureLoaded()
     }

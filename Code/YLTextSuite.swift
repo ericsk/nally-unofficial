@@ -1,100 +1,89 @@
 import Foundation
 
-@objc(YLTextSuite)
-public class YLTextSuite: NSObject {
-    
-    private let space: UInt16 = 0x0020
-    private let tab: UInt16 = 0x0009
-    private let lf: UInt16 = 0x000a
-    private let cr: UInt16 = 0x000d
-    
+public struct YLTextSuite: Sendable {
+    public init() {}
+
+    @inline(__always)
     private func isGluingCharacter(_ c: Character) -> Bool {
-        guard let utf16Val = c.utf16.first else { return false }
-        if utf16Val >= 65 && utf16Val <= 90 { return true } // A-Z
-        if utf16Val >= 97 && utf16Val <= 122 { return true } // a-z
-        if utf16Val >= 48 && utf16Val <= 57 { return true } // 0-9
-        
-        let punctuation = "'\".,;:*&^#@~`="
-        return punctuation.contains(c)
+        let scalars = c.unicodeScalars
+        guard let first = scalars.first, scalars.index(after: scalars.startIndex) == scalars.endIndex else {
+            return false
+        }
+        let v = first.value
+        if (v >= 65 && v <= 90) || (v >= 97 && v <= 122) || (v >= 48 && v <= 57) {
+            return true
+        }
+        switch v {
+        case 0x27, 0x22, 0x2E, 0x2C, 0x3B, 0x3A, 0x2A, 0x26, 0x5E, 0x23, 0x40, 0x7E, 0x60, 0x3D:
+            return true
+        default:
+            return false
+        }
     }
-    
-    @objc public func wrapText(_ text: String, withLength length: Int32, encoding: YLEncoding) -> String {
+
+    public func wrapText(_ text: String, withLength length: Int32, encoding: YLEncoding) -> String {
         let spaceRun = YLRun(string: " ", type: .space, encoding: encoding)
         let tabRun = YLRun(string: "\t", type: .tab, encoding: encoding)
         let lineRun = YLRun(string: "\n", type: .newLine, encoding: encoding)
-        
+
         var bufferRun = YLRun(string: "", type: .string, encoding: encoding)
         var runs: [YLRun] = []
-        
+        runs.reserveCapacity(text.count)
+
         let commitBufferRun = {
             if !bufferRun.string.isEmpty {
                 runs.append(bufferRun)
                 bufferRun = YLRun(string: "", type: .string, encoding: encoding)
             }
         }
-        
+
         /* Create runs from the text */
-        var previousWasCR = false
         for char in text {
-            guard let utf16Val = char.utf16.first else { continue }
-            if utf16Val == cr {
-                commitBufferRun()
-                runs.append(lineRun)
-                previousWasCR = true
-                continue
-            }
-            if utf16Val == lf {
-                if previousWasCR {
-                    previousWasCR = false
-                    continue
-                }
+            if char == "\r\n" || char == "\r" || char == "\n" {
                 commitBufferRun()
                 runs.append(lineRun)
                 continue
             }
-            previousWasCR = false
-            
-            if utf16Val == space {
+            if char == " " {
                 commitBufferRun()
                 runs.append(spaceRun)
                 continue
             }
-            if utf16Val == tab {
+            if char == "\t" {
                 commitBufferRun()
                 runs.append(tabRun)
                 continue
             }
-            
-            let s = String(char)
+
             if !isGluingCharacter(char) {
                 commitBufferRun()
-                runs.append(YLRun(string: s, type: .string, encoding: encoding))
+                runs.append(YLRun(string: String(char), type: .string, encoding: encoding))
             } else {
-                bufferRun.appendString(s)
+                bufferRun.appendCharacter(char)
             }
         }
         commitBufferRun()
-        
+
         var result: [String] = []
-        let len = Int(length)
+        let len = max(1, Int(length))
         var line = YLLine(width: len)
         var queue = RunQueue(runs: runs)
-        
-        /* Layout the run */
+
+        /* Layout the runs */
         while !queue.isEmpty {
             guard let run = queue.popFirst() else { break }
-            
+
             if run.type == .newLine {
                 result.append(line.description)
                 line = YLLine(width: len)
                 continue
             }
-            
+
             if line.hasRoomForRun(run) {
                 line.addRun(run)
                 continue
             }
-            
+
             // if the line is empty, split the run
             if line.runs.isEmpty {
                 let splittedRuns = run.forceSplitToMaxLength(len)
@@ -105,14 +94,13 @@ public class YLTextSuite: NSObject {
                 }
                 continue
             }
-            
+
             // create a new line
             queue.prepend(run)
             if run.shouldBeAvoidAtBeginOfLine() || (line.lastStringRun()?.shouldBeAvoidAtEndOfLine() ?? false) {
                 if let poppedRuns = line.popRunsToWrapLine(), !poppedRuns.isEmpty {
                     queue.prepend(contentsOf: poppedRuns)
-                } else if line.length < line.width { // can't pop, force split only if run actually splits
-                    let first = queue.popFirst()!
+                } else if line.length < line.width, let first = queue.popFirst() {
                     let splittedRuns = first.forceSplitToMaxLength(line.width - line.length)
                     queue.prepend(contentsOf: splittedRuns)
                     if splittedRuns.count > 1 {
@@ -120,34 +108,41 @@ public class YLTextSuite: NSObject {
                     }
                 }
             }
-            
+
             result.append(line.description)
             line = YLLine(width: len)
         }
-        
+
         if !line.runs.isEmpty {
             result.append(line.description)
         }
-        
+
         return result.joined(separator: "\n")
     }
-    
-    @objc public func paddingText(_ text: String, withLeftPadding leftPadding: Int32) -> String {
-        let paddingString = String(repeating: " ", count: Int(leftPadding))
+
+    public func paddingText(_ text: String, withLeftPadding leftPadding: Int32) -> String {
+        let padCount = max(0, Int(leftPadding))
+        guard padCount > 0, !text.isEmpty else { return text }
+
+        let paddingString = String(repeating: " ", count: padCount)
         var result = ""
-        
-        for (i, char) in text.enumerated() {
-            if char.utf16.first == lf {
+        result.reserveCapacity(text.count + padCount * 8)
+
+        var isFirst = true
+        for char in text {
+            if char == "\n" || char == "\r\n" {
                 result.append(char)
                 result.append(paddingString)
-            } else if i == 0 {
+                isFirst = false
+            } else if isFirst {
                 result.append(paddingString)
                 result.append(char)
+                isFirst = false
             } else {
                 result.append(char)
             }
         }
-        
+
         return result
     }
 }
@@ -156,15 +151,15 @@ private struct RunQueue {
     private let originalRuns: [YLRun]
     private var headIndex: Int = 0
     private var prependStack: [YLRun] = []
-    
+
     init(runs: [YLRun]) {
         self.originalRuns = runs
     }
-    
+
     var isEmpty: Bool {
         return prependStack.isEmpty && headIndex >= originalRuns.count
     }
-    
+
     mutating func popFirst() -> YLRun? {
         if let run = prependStack.popLast() {
             return run
@@ -176,15 +171,14 @@ private struct RunQueue {
         }
         return nil
     }
-    
+
     mutating func prepend(_ run: YLRun) {
         prependStack.append(run)
     }
-    
+
     mutating func prepend(contentsOf runs: [YLRun]) {
         for run in runs.reversed() {
             prependStack.append(run)
         }
     }
 }
-

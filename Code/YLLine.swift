@@ -1,51 +1,60 @@
 import Foundation
 
-@objc(YLLine)
-public class YLLine: NSObject {
-    @objc public var width: Int
-    @objc public var runs: [YLRun] = []
-    
+public struct YLLine: Sendable, CustomStringConvertible {
+    public var width: Int
+    public private(set) var runs: [YLRun] = []
+    public private(set) var length: Int = 0
+
     private let tabSize = 4
-    
-    @objc public init(width: Int) {
+
+    public init(width: Int) {
         self.width = width
-        super.init()
     }
-    
-    @objc public static func line(withWidth width: Int) -> YLLine {
+
+    public static func line(withWidth width: Int) -> YLLine {
         return YLLine(width: width)
     }
-    
-    @objc public var length: Int {
-        var length = 0
-        for run in runs {
-            if length >= width && run.type == .space { continue }
-            
-            if run.type == .tab {
-                length += (tabSize - (length % tabSize))
-                if length >= width {
-                    length = width
-                }
-                continue
-            }
-            length += run.length
-        }
-        return length
-    }
-    
-    @objc public func hasRoomForRun(_ run: YLRun) -> Bool {
+
+    public func hasRoomForRun(_ run: YLRun) -> Bool {
         if run.type == .space { return true }
         if run.type == .tab { return true }
         if run.type == .newLine { return false }
-        
+
         return run.length + self.length <= self.width
     }
-    
-    @objc public func addRun(_ run: YLRun) {
+
+    public mutating func addRun(_ run: YLRun) {
         runs.append(run)
+        if length >= width && run.type == .space {
+            return
+        }
+        if run.type == .tab {
+            length += (tabSize - (length % tabSize))
+            if length >= width {
+                length = width
+            }
+            return
+        }
+        length += run.length
     }
-    
-    @objc public func lastStringRun() -> YLRun? {
+
+    private mutating func recomputeLength() {
+        var computed = 0
+        for run in runs {
+            if computed >= width && run.type == .space { continue }
+            if run.type == .tab {
+                computed += (tabSize - (computed % tabSize))
+                if computed >= width {
+                    computed = width
+                }
+                continue
+            }
+            computed += run.length
+        }
+        length = computed
+    }
+
+    public func lastStringRun() -> YLRun? {
         for run in runs.reversed() {
             if run.type == .string {
                 return run
@@ -53,45 +62,41 @@ public class YLLine: NSObject {
         }
         return nil
     }
-    
-    @objc public func popRunsToWrapLine() -> [YLRun]? {
-        let originRuns = runs
-        var poppedRuns: [YLRun] = []
-        
-        while !runs.isEmpty {
-            let run = runs.removeLast()
-            poppedRuns.append(run)
-            
-            if !runs.isEmpty && !runs.last!.shouldBeAvoidAtEndOfLine() && !run.shouldBeAvoidAtBeginOfLine() {
-                poppedRuns.reverse()
+
+    public mutating func popRunsToWrapLine() -> [YLRun]? {
+        guard runs.count >= 2 else { return nil }
+        for splitIndex in stride(from: runs.count - 1, through: 1, by: -1) {
+            if !runs[splitIndex - 1].shouldBeAvoidAtEndOfLine() &&
+               !runs[splitIndex].shouldBeAvoidAtBeginOfLine() {
+                let poppedRuns = Array(runs[splitIndex...])
+                runs.removeSubrange(splitIndex...)
+                recomputeLength()
                 return poppedRuns
             }
         }
-        
-        runs = originRuns
         return nil
     }
-    
-    @objc public override var description: String {
+
+    public var description: String {
         var result = ""
-        var length = 0
-        
+        var currentLength = 0
+
         for run in runs {
-            if length >= width && run.type == .space { continue }
-            
+            if currentLength >= width && run.type == .space { continue }
+
             if run.type == .tab {
-                var numberOfSpaces = (tabSize - (length % tabSize))
+                var numberOfSpaces = (tabSize - (currentLength % tabSize))
                 while numberOfSpaces > 0 {
-                    if length >= width { break }
+                    if currentLength >= width { break }
                     result.append(" ")
                     numberOfSpaces -= 1
-                    length += 1
+                    currentLength += 1
                 }
                 continue
             }
-            
+
             result.append(run.string)
-            length += run.length
+            currentLength += run.length
         }
         return result
     }
