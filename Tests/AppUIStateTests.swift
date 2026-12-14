@@ -1354,18 +1354,30 @@ struct AppUIStateTests {
         #expect(doubleByteIndex < hiddenTextIndex)
         #expect(hiddenTextIndex < loginIndex)
 
-        // No flexible space before sites / address pushing items to the right edge
-        let prefixIDs = rawIDs[..<sitesIndex]
-        #expect(!prefixIDs.contains(NSToolbarItem.Identifier.flexibleSpace.rawValue))
+        // No flexible space or dangling spacer items
+        #expect(!rawIDs.contains(NSToolbarItem.Identifier.flexibleSpace.rawValue))
+        #expect(!rawIDs.contains(NSToolbarItem.Identifier.space.rawValue))
 
-        // Verify left-aligned frames start on the left half of the window and increase monotonically
+        // Verify left-aligned frames start on the left half of the window, increase monotonically,
+        // and leave explicit spacing around the actual NSTextField bezel
+        let addressField = try #require(controller.addressTextField)
+        let fieldRect = addressField.convert(addressField.bounds, to: nil)
+
         let sitesRect = itemRects[sitesIndex]
         let addressRect = itemRects[addressIndex]
+        let doubleByteRect = itemRects[doubleByteIndex]
         let loginRect = itemRects[loginIndex]
-        if sitesRect.minX >= 0 && addressRect.minX >= 0 && loginRect.minX >= 0 {
+        if sitesRect.minX >= 0 && addressRect.minX >= 0 && doubleByteRect.minX >= 0 && loginRect.minX >= 0 {
+            let leadingGap = fieldRect.minX - sitesRect.maxX
+            let trailingGap = doubleByteRect.minX - fieldRect.maxX
+            print("[ToolbarAudit] fieldRect=\(fieldRect.minX)..\(fieldRect.maxX) (w=\(fieldRect.width)) leadingGap=\(leadingGap) trailingGap=\(trailingGap)")
             #expect(sitesRect.minX < window.frame.width * 0.25)
-            #expect(sitesRect.minX < addressRect.minX)
-            #expect(addressRect.maxX <= loginRect.maxX)
+            #expect(abs(fieldRect.width - 280) <= 2)
+            #expect(leadingGap >= 8)
+            #expect(trailingGap >= 8)
+            #expect(sitesRect.maxX <= addressRect.minX)
+            #expect(addressRect.maxX <= doubleByteRect.minX)
+            #expect(doubleByteRect.maxX <= loginRect.maxX)
             #expect(loginRect.maxX < window.frame.width * 0.85)
         }
     }

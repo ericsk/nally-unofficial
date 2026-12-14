@@ -660,6 +660,25 @@ struct MainSwiftUIWindowView: View {
     @Bindable var config = YLLGlobalConfig.sharedInstance()
     @Environment(\.openWindow) private var openWindow
 
+    private var addressBarView: some View {
+        AddressBarTextField(
+            text: Bindable(appState).addressText,
+            shouldFocus: appState.focusAddressBar,
+            controller: appState.controller,
+            onSubmit: {
+                let finalAddress = appState.controller.connect(toAddressString: appState.addressText)
+                if !finalAddress.isEmpty {
+                    appState.addressText = finalAddress
+                }
+            },
+            onEscape: {
+                appState.controller.focusTerminalView()
+            }
+        )
+        .frame(width: 280)
+        .padding(.horizontal, 8)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             NallyTabBarView(appState: appState)
@@ -677,23 +696,22 @@ struct MainSwiftUIWindowView: View {
                 .help("Manage Sites")
             }
 
-            ToolbarItem(id: "address", placement: .navigation) {
-                AddressBarTextField(
-                    text: Bindable(appState).addressText,
-                    shouldFocus: appState.focusAddressBar,
-                    controller: appState.controller,
-                    onSubmit: {
-                        let finalAddress = appState.controller.connect(toAddressString: appState.addressText)
-                        if !finalAddress.isEmpty {
-                            appState.addressText = finalAddress
-                        }
-                    },
-                    onEscape: {
-                        appState.controller.focusTerminalView()
-                    }
-                )
-                .frame(width: 280)
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *) {
+                ToolbarItem(id: "address", placement: .navigation) {
+                    addressBarView
+                }
+                .sharedBackgroundVisibility(.hidden)
+            } else {
+                ToolbarItem(id: "address", placement: .navigation) {
+                    addressBarView
+                }
             }
+            #else
+            ToolbarItem(id: "address", placement: .navigation) {
+                addressBarView
+            }
+            #endif
 
             ToolbarItem(id: "doubleByte", placement: .navigation) {
                 Toggle(isOn: $config.detectDoubleByte) {
